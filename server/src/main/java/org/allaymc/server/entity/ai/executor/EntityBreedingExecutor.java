@@ -7,36 +7,42 @@ import org.allaymc.api.entity.ai.memory.MemoryTypes;
 import org.allaymc.api.entity.interfaces.EntityAnimal;
 import org.allaymc.api.entity.interfaces.EntityIntelligent;
 import org.allaymc.api.math.location.Location3d;
+import org.joml.primitives.AABBd;
 import org.joml.Vector3d;
 
 import static org.allaymc.server.entity.ai.executor.EntityControlHelper.*;
 
 /**
- * {@code EntityBreedingExecutor} pairs same-type intelligent entities, guides
- * them toward each other, and lets the initiating executor create a baby. Each
- * participant stores its partner's runtime ID in {@code ENTITY_SPOUSE}; an
- * atomic per-key claim prevents replacement of an already nonempty spouse entry
- * during acquisition, while the reciprocal local entry is written separately.
+ * {@code EntityBreedingExecutor} pairs same-type intelligent entities, guides them together, and creates one offspring.
+ * The lower runtime-ID participant owns completion, while both participants retain reciprocal spouse IDs; partner
+ * discovery uses local spatial candidates instead of scanning the entire dimension.
  *
  * <p>
- * The execution timer begins at activation rather than at pairing. A paired
- * initiator can complete breeding after the duration when close enough, and
- * paired executions otherwise time out after an additional buffer. An execution
- * finding no spouse returns before that timeout check and keeps searching.
- * Normal stop and interruption clear both participants' route, look, and spouse
- * memories; the cleanup does not verify that those memories still describe the
- * same pairing.
+ * Pair acquisition reserves the initiator's spouse memory before claiming the candidate's memory. Only an entity with
+ * a lower runtime ID may initiate with a higher-ID candidate, so reciprocal AI ticks cannot both become offspring
+ * owners. Each per-entity reservation uses {@code putIfAbsent}; a losing candidate claim clears only the initiator's
+ * reservation, preventing concurrent pairings from overwriting one another. {@code findSpouse} reads local physics
+ * bounds during the parallel AI phase before physics updates, and pair memories change only after {@code claimPair}
+ * reserves both participants.
+ *
+ * <p>
+ * The execution timer begins at activation rather than at pairing. The initiator creates offspring only after the
+ * configured duration and within the completion radius; paired executions otherwise time out after an additional
+ * buffer. An execution finding no spouse keeps searching. Stop and interruption clear route and look intent and remove
+ * spouse memories only when those entries still name this pairing, so delayed cleanup cannot erase a newer claim.
  *
  * @author daoge_cmd
  */
 public class EntityBreedingExecutor implements BehaviorExecutor {
 
     /**
-     * {@code FINDING_RANGE_SQUARED} limits partner selection to a sixteen-block
-     * radius, using squared world distance to compare candidates without taking
-     * square roots.
+     * {@code FINDING_RANGE} limits local partner discovery and exact eligibility to sixteen blocks.
      */
-    protected static final int FINDING_RANGE_SQUARED = 256;
+    protected static final int FINDING_RANGE = 16;
+    /**
+     * {@code FINDING_RANGE_SQUARED} compares candidates to {@code FINDING_RANGE} without square roots.
+     */
+    protected static final int FINDING_RANGE_SQUARED = FINDING_RANGE * FINDING_RANGE;
 
     /**
      * Minimum breeding execution ticks.
@@ -78,8 +84,8 @@ public class EntityBreedingExecutor implements BehaviorExecutor {
 
     /**
      * Resets local pairing state and installs the approach movement speed.
-     * Existing spouse memory remains available for the first execution to
-     * resolve a pairing already established by another entity.
+     * Existing spouse memory remains available for the first execution to resolve a pairing already established by
+     * the lower-ID participant; the supplied duration and speed are retained without range validation.
      */
     @Override
     public void onStart(EntityIntelligent entity) {
@@ -91,18 +97,15 @@ public class EntityBreedingExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Resolves or acquires a partner, updates approach targets, and checks
-     * breeding completion. A participant first honors a resolvable live spouse
-     * ID already in its memory; otherwise it searches for an eligible nearby
-     * candidate and attempts that candidate's per-key claim.
+     * Resolves or acquires a reciprocal partner, updates approach targets, and checks breeding completion.
+     * Only the lower-ID participant may claim a higher-ID candidate, and both spouse memories must be reserved before
+     * either executor treats the pair as established.
      *
      * <p>
-     * Only the initiator spawns a baby after the duration and within the
-     * completion radius, then clears both love flags. Paired work stops after
-     * the duration plus buffer, but a missing partner or failed claim returns
-     * {@code true} before that timeout is checked. Partner movement exceeding
-     * one block requests another path; each executing participant updates its
-     * own look target toward the partner's eyes.
+     * The initiator spawns after the configured duration when partners are within two blocks, then clears both love
+     * flags. Paired work stops after the duration plus buffer, while missing partners and failed claims continue
+     * searching. Partner movement exceeding one block requests another path, and both participants look toward the
+     * partner's eyes.
      */
     @Override
     public boolean execute(EntityIntelligent entity) {
@@ -110,34 +113,32 @@ public class EntityBreedingExecutor implements BehaviorExecutor {
 
         if (spouse == null || spouse.isDead()) {
             spouse = null;
-            // Honor a partner ID written by another executor before making a new
-            // claim, allowing the other participant to retain responsibility for baby creation.
+            isInitiator = false;
             var spouseId = entity.getMemoryStorage().get(MemoryTypes.ENTITY_SPOUSE);
             if (spouseId != null) {
                 var resolved = entity.getDimension().getEntityManager().getEntity(spouseId);
-                if (resolved != null && !resolved.isDead()) {
+                if (resolved instanceof EntityIntelligent spouseIntelligent
+                        && !resolved.isDead()
+                        && spouseIntelligent.getMemoryStorage().get(MemoryTypes.ENTITY_SPOUSE) != null
+                        && spouseIntelligent.getMemoryStorage().get(MemoryTypes.ENTITY_SPOUSE) == entity.getRuntimeId()) {
                     spouse = resolved;
+                    isInitiator = entity.getRuntimeId() < spouse.getRuntimeId();
+                } else {
+                    entity.getMemoryStorage().clear(MemoryTypes.ENTITY_SPOUSE);
                 }
             }
 
             if (spouse == null) {
-                spouse = findSpouse(entity);
-                if (spouse == null) {
-                    // Partner absence skips the timeout below, so this execution remains
-                    // active and retries discovery on a later behavior tick without a time limit.
+                var candidate = findSpouse(entity);
+                if (candidate == null) {
+                    // Partner absence skips the timeout below, so discovery retries on later behavior ticks.
                     return true;
                 }
-                isInitiator = true;
-                if (spouse instanceof EntityIntelligent spouseIntelligent) {
-                    // Resolve competing claims inside the candidate's memory operation. A
-                    // failed claim drops local pairing state and retries discovery on the next tick.
-                    if (!spouseIntelligent.getMemoryStorage().putIfAbsent(MemoryTypes.ENTITY_SPOUSE, entity.getRuntimeId())) {
-                        spouse = null;
-                        isInitiator = false;
-                        return true;
-                    }
+                if (!claimPair(entity, candidate)) {
+                    return true;
                 }
-                entity.getMemoryStorage().put(MemoryTypes.ENTITY_SPOUSE, spouse.getRuntimeId());
+                spouse = candidate;
+                isInitiator = true;
             }
         }
 
@@ -153,8 +154,6 @@ public class EntityBreedingExecutor implements BehaviorExecutor {
                 spouseLoc.x(), spouseLoc.y() + spouse.getEyeHeight(), spouseLoc.z()
         ));
 
-        // The acquiring executor owns baby creation; a participant resolving an existing
-        // spouse ID only follows, so both sides do not normally spawn a baby.
         if (isInitiator) {
             double distSq = entity.getLocation().distanceSquared(spouseLoc);
             // Completion requires partners within two blocks after the configured duration.
@@ -173,15 +172,16 @@ public class EntityBreedingExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Clears route, look, and spouse memories for both retained participants,
-     * then resets local pairing state. Cleanup does not compare spouse IDs
-     * before removing them and does not restore movement speed.
+     * Clears route and look intent for both retained participants and removes only matching spouse entries.
+     * Local ownership is reset without restoring movement speed or deleting a memory that now belongs to another pair.
      */
     @Override
     public void onStop(EntityIntelligent entity) {
         clearEntityState(entity);
         if (spouse instanceof EntityIntelligent spouseIntelligent) {
             clearEntityState(spouseIntelligent);
+            clearSpouseEntry(spouseIntelligent, entity.getRuntimeId());
+            clearSpouseEntry(entity, spouse.getRuntimeId());
         }
         spouse = null;
         isInitiator = false;
@@ -198,39 +198,85 @@ public class EntityBreedingExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Clears one participant's route target, look target, and spouse entry.
-     * Removing the route target also clears movement segment endpoints; the
-     * method leaves love eligibility and movement speed unchanged.
+     * Clears one participant's route and look targets while preserving spouse ownership for the paired cleanup.
+     * Removing the route target also clears movement segment endpoints; love eligibility and movement speed remain unchanged.
      */
     protected void clearEntityState(EntityIntelligent entity) {
         removeRouteTarget(entity);
         removeLookTarget(entity);
-        entity.getMemoryStorage().clear(MemoryTypes.ENTITY_SPOUSE);
     }
 
     /**
-     * Returns the nearest unpaired in-love candidate of the same entity type
-     * within the configured squared radius. Animal babies are excluded, while
-     * other intelligent candidate types receive no baby-state check. This scan
-     * does not claim the selected entry or separately filter dead candidates.
+     * Clears a spouse entry only when it still names the expected partner.
      */
-    protected Entity findSpouse(EntityIntelligent entity) {
-        Entity nearest = null;
+    protected void clearSpouseEntry(EntityIntelligent entity, long expectedPartnerId) {
+        var storedPartnerId = entity.getMemoryStorage().get(MemoryTypes.ENTITY_SPOUSE);
+        if (storedPartnerId != null && storedPartnerId == expectedPartnerId) {
+            entity.getMemoryStorage().clear(MemoryTypes.ENTITY_SPOUSE);
+        }
+    }
+
+    /**
+     * Reserves both spouse memories so concurrent initiators cannot overwrite a shared candidate.
+     * The caller must pass a higher-ID candidate, and both per-entity claims must succeed before the pair becomes
+     * visible to either executor. A failed candidate claim rolls back the initiator's newly reserved memory, leaving
+     * the existing owner untouched; callers must retry discovery rather than treating a failed claim as a pair.
+     */
+    protected boolean claimPair(EntityIntelligent entity, EntityIntelligent candidate) {
+        if (candidate.getRuntimeId() <= entity.getRuntimeId()) {
+            return false;
+        }
+        var entityMemory = entity.getMemoryStorage();
+        // Reserve the caller first so competing attempts fail before claiming another entity.
+        if (!entityMemory.putIfAbsent(MemoryTypes.ENTITY_SPOUSE, candidate.getRuntimeId())) {
+            return false;
+        }
+
+        if (!candidate.getMemoryStorage().putIfAbsent(MemoryTypes.ENTITY_SPOUSE, entity.getRuntimeId())) {
+            // Release the newly inserted caller claim after losing the candidate reservation.
+            entityMemory.clear(MemoryTypes.ENTITY_SPOUSE);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Returns the nearest eligible higher-ID candidate of the same entity type within the configured squared radius.
+     * The physics engine supplies local AABB-overlap candidates, which are then filtered by exact distance, liveness,
+     * love state, species, baby status, runtime-ID ownership, and spouse reservation. This avoids walking every entity
+     * in the dimension on repeated partner searches while retaining a squared-distance comparison without square roots.
+     * The selected candidate is not reserved until {@code claimPair} succeeds, so concurrent discovery still requires
+     * atomic memory claims before either executor treats the pair as established.
+     */
+    protected EntityIntelligent findSpouse(EntityIntelligent entity) {
+        if (entity instanceof EntityAnimal animal && animal.isBaby()) {
+            return null;
+        }
+
+        EntityIntelligent nearest = null;
         double nearestDistSq = Double.MAX_VALUE;
 
-        for (var candidate : entity.getDimension().getEntities().values()) {
+        var location = entity.getLocation();
+        var searchBounds = new AABBd(
+                location.x() - FINDING_RANGE, location.y() - FINDING_RANGE, location.z() - FINDING_RANGE,
+                location.x() + FINDING_RANGE, location.y() + FINDING_RANGE, location.z() + FINDING_RANGE
+        );
+        var candidates = entity.getDimension().getEntityManager().getPhysicsService()
+                .computeCollidingEntities(searchBounds);
+        for (var candidate : candidates) {
             if (candidate == entity) continue;
             if (candidate.getEntityType() != entity.getEntityType()) continue;
             if (!(candidate instanceof EntityIntelligent candidateIntelligent)) continue;
+            if (candidate.getRuntimeId() <= entity.getRuntimeId() || candidate.isDead()) continue;
             if (!candidateIntelligent.getMemoryStorage().get(MemoryTypes.IS_IN_LOVE)) continue;
             if (candidate instanceof EntityAnimal animal && animal.isBaby()) continue;
             if (candidateIntelligent.getMemoryStorage().get(MemoryTypes.ENTITY_SPOUSE) != null) continue;
 
-            double distSq = entity.getLocation().distanceSquared(candidate.getLocation());
+            double distSq = location.distanceSquared(candidate.getLocation());
             if (distSq > FINDING_RANGE_SQUARED) continue;
             if (distSq < nearestDistSq) {
                 nearestDistSq = distSq;
-                nearest = candidate;
+                nearest = candidateIntelligent;
             }
         }
 
@@ -238,9 +284,11 @@ public class EntityBreedingExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Creates a same-type entity at the parent's current location and adds it
-     * to the dimension. Animals become babies, and intelligent offspring
-     * receive the parent's current tick as their initial love timestamp.
+     * Creates a same-type entity at the parent's current location and publishes it to the dimension.
+     * Animal offspring enter baby state before publication, so the entity manager receives the completed offspring
+     * state; non-animal factory results are published without animal-specific mutation. Factory or manager failures
+     * propagate to the behavior caller, and this method does not attempt a second spawn after failure within this
+     * execution.
      */
     protected void spawnBaby(EntityIntelligent entity) {
         var loc = entity.getLocation();
@@ -250,11 +298,6 @@ public class EntityBreedingExecutor implements BehaviorExecutor {
         );
         if (baby instanceof EntityAnimal animalBaby) {
             animalBaby.setBaby(true);
-        }
-        // Breeding eligibility reads LAST_IN_LOVE_TIME for its cooldown. This write uses
-        // the parent's current tick, while later offspring checks use their own tick clock.
-        if (baby instanceof EntityIntelligent babyIntelligent) {
-            babyIntelligent.getMemoryStorage().put(MemoryTypes.LAST_IN_LOVE_TIME, entity.getTick());
         }
         entity.getDimension().getEntityManager().addEntity(baby);
     }

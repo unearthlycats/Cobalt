@@ -2,6 +2,7 @@ package org.allaymc.server.entity.ai.behavior;
 
 import lombok.Getter;
 import org.allaymc.api.entity.ai.behavior.Behavior;
+import org.allaymc.api.entity.ai.behavior.BehaviorControl;
 import org.allaymc.api.entity.interfaces.EntityIntelligent;
 
 import java.util.Collections;
@@ -24,6 +25,8 @@ import java.util.concurrent.ThreadLocalRandom;
  * must provide suitable weights and account for repeated evaluation. Successful
  * evaluation replaces {@code activeBehavior}; failed evaluation leaves any
  * previous selection intact until a stop or interruption callback clears it.
+ * Scheduler claims and opt-in status follow the selected child, so a composite
+ * participates in the same arbitration as the behavior it delegates.
  *
  * @author daoge_cmd
  */
@@ -141,15 +144,38 @@ public class WeightedMultiBehavior extends AbstractBehavior {
     }
 
     /**
+     * Returns the selected child's exclusive controls while a selection exists.
+     * The scheduler queries this after evaluation and before activation; an
+     * unselected composite reports an empty set.
+     */
+    @Override
+    public Set<BehaviorControl> getControls() {
+        return activeBehavior == null ? Set.of() : activeBehavior.getControls();
+    }
+
+    /**
+     * Returns whether the selected child opted into control arbitration. This
+     * preserves legacy behavior for composites selecting an unconfigured child,
+     * while explicit empty claims remain independently schedulable.
+     */
+    @Override
+    public boolean usesControlArbitration() {
+        return activeBehavior != null && activeBehavior.usesControlArbitration();
+    }
+
+    /**
      * Forwards interruption to the selected child, then clears the selection.
-     * An absent child requires no cleanup; if the child callback throws, the
-     * retained selection is not cleared.
+     * An absent child requires no cleanup; the selection is cleared even when
+     * the child callback throws so a failed child cannot retain stale claims.
      */
     @Override
     public void onInterrupt(EntityIntelligent entity) {
         if (activeBehavior != null) {
-            activeBehavior.onInterrupt(entity);
-            activeBehavior = null;
+            try {
+                activeBehavior.onInterrupt(entity);
+            } finally {
+                activeBehavior = null;
+            }
         }
     }
 
@@ -167,14 +193,17 @@ public class WeightedMultiBehavior extends AbstractBehavior {
 
     /**
      * Forwards normal completion to the selected child, then clears the
-     * selection. An absent child requires no cleanup; if the child callback
-     * throws, the retained selection is not cleared.
+     * selection. An absent child requires no cleanup; the selection is cleared
+     * even when the child callback throws so later evaluations start cleanly.
      */
     @Override
     public void onStop(EntityIntelligent entity) {
         if (activeBehavior != null) {
-            activeBehavior.onStop(entity);
-            activeBehavior = null;
+            try {
+                activeBehavior.onStop(entity);
+            } finally {
+                activeBehavior = null;
+            }
         }
     }
 

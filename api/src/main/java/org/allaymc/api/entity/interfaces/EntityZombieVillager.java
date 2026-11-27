@@ -1,15 +1,18 @@
 package org.allaymc.api.entity.interfaces;
 
-import org.allaymc.api.entity.Entity;
+import org.allaymc.api.entity.component.EntityBabyComponent;
+import org.allaymc.api.entity.component.EntityContainerHolderComponent;
+import org.allaymc.api.entity.component.EntityHeadYawComponent;
 import org.allaymc.api.entity.component.EntityUndeadComponent;
 
 /**
- * {@code EntityZombieVillager} identifies legacy zombie villagers through the
- * common entity and undead component contracts. {@link Entity} supplies the
- * entity lifecycle, while {@link EntityUndeadComponent} exposes the
- * sunlight-ignition rule used when consumers apply behavior to undead entities.
- * The default sunlight rule permits ignition.
+ * {@code EntityZombieVillager} represents a legacy undead villager with
+ * intelligent movement, behavior-group AI, head rotation, baby form, and
+ * equipment capabilities. The component contracts let the server apply
+ * zombie-family pursuit, melee combat, retaliation, and sunlight ignition
+ * without treating the entity as a generic base entity.
  */
-public interface EntityZombieVillager extends Entity, EntityUndeadComponent {
+public interface EntityZombieVillager extends EntityIntelligent, EntityHeadYawComponent, EntityUndeadComponent,
+        EntityContainerHolderComponent, EntityBabyComponent {
 
 }

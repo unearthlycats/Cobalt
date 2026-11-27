@@ -559,14 +559,20 @@ public final class ComponentBlueprint<T extends ComponentClass> {
     }
 
     /**
-     * Resolves a mutable {@link VarHandle} for {@code field} through its
-     * declaring class, rejecting {@code final} fields at build time so runtime
-     * wiring never fails with {@code UnsupportedOperationException}.
+     * Resolves a mutable instance-field {@link VarHandle} through the declaring
+     * class, rejecting final and static fields during blueprint compilation.
+     * Injection supplies a component receiver, so static fields fail validation
+     * before entity creation rather than producing a receiver/signature mismatch.
      */
     private static VarHandle unreflectField(Field field) {
         if (Modifier.isFinal(field.getModifiers())) {
             throw new ComponentInjectException(
                     "Injected field " + field.getDeclaringClass().getName() + "#" + field.getName() + " cannot be final"
+            );
+        }
+        if (Modifier.isStatic(field.getModifiers())) {
+            throw new ComponentInjectException(
+                    "Injected field " + field.getDeclaringClass().getName() + "#" + field.getName() + " cannot be static"
             );
         }
         try {

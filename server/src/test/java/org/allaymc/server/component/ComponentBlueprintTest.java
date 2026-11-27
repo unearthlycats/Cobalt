@@ -5,6 +5,7 @@ import org.allaymc.api.blockentity.BlockEntity;
 import org.allaymc.api.component.Component;
 import org.allaymc.api.component.ComponentInitInfo;
 import org.allaymc.api.entity.Entity;
+import org.allaymc.api.entity.EntityInitInfo;
 import org.allaymc.api.entity.component.EntityComponent;
 import org.allaymc.api.eventbus.EventHandler;
 import org.allaymc.api.eventbus.event.Event;
@@ -17,6 +18,7 @@ import org.allaymc.server.blockentity.impl.BlockEntityImpl;
 import org.allaymc.server.component.annotation.ComponentObject;
 import org.allaymc.server.component.annotation.Dependency;
 import org.allaymc.server.component.annotation.Manager;
+import org.allaymc.server.entity.component.EntityBaseComponentImpl;
 import org.allaymc.server.entity.component.player.EntityPlayerBaseComponentImpl;
 import org.allaymc.server.entity.impl.EntityImpl;
 import org.allaymc.server.item.impl.ItemStackImpl;
@@ -144,6 +146,25 @@ class ComponentBlueprintTest {
         ), null);
         var optionalOwner = optionalBlueprint.newInstance(new FixtureInitInfo("opt"));
         assertNull(optionalOwner.getComponent(OptionalDepComponentImpl.class).optionalBase);
+    }
+
+    /**
+     * Compiles a component with a static owner-injection field against an entity
+     * blueprint. The invalid field must fail during compilation, before runtime
+     * wiring can call its receiver-less VarHandle with instance arguments.
+     */
+    @Test
+    void testStaticComponentObjectFieldIsRejectedDuringBlueprintCompilation() {
+        var exception = assertThrows(ComponentInjectException.class, () ->
+                ComponentBlueprint.compile(EntityImpl.class, List.of(
+                        ComponentProvider.of(
+                                initInfo -> new EntityBaseComponentImpl((EntityInitInfo) initInfo),
+                                EntityBaseComponentImpl.class
+                        ),
+                        ComponentProvider.of(StaticOwnerComponentImpl::new, StaticOwnerComponentImpl.class)
+                ), null));
+
+        assertTrue(exception.getMessage().contains("cannot be static"));
     }
 
     /**
@@ -357,6 +378,16 @@ class ComponentBlueprintTest {
         /** Owner field incompatible with {@link EmptyOwner}. */
         @ComponentObject
         private Entity wrongOwner;
+    }
+
+    /** {@code StaticOwnerComponentImpl} deliberately models invalid static owner injection. */
+    static final class StaticOwnerComponentImpl implements ItemComponent {
+        /**
+         * Static owner field reproducing a VarHandle without an instance receiver
+         * coordinate during component initialization.
+         */
+        @ComponentObject
+        private static Entity owner;
     }
 
     /** Component declaring an illegal final injected manager field. */

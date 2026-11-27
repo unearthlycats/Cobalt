@@ -48,5 +48,21 @@ public enum SimpleEntityAction implements EntityAction {
     /**
      * Grass eating animation used by grazing entities.
      */
-    EAT_GRASS
+    EAT_GRASS,
+    /**
+     * Creeper priming event that begins the client swelling sequence.
+     */
+    PRIME_CREEPER,
+    /**
+     * Successful taming feedback for a newly owned animal.
+     */
+    TAME_SUCCEEDED,
+    /**
+     * Failed taming feedback for an unsuccessful attempt.
+     */
+    TAME_FAILED,
+    /**
+     * Jump event used by species-specific leap behaviors.
+     */
+    JUMP
 }

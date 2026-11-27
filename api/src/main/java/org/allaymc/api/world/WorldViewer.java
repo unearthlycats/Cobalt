@@ -9,6 +9,7 @@ import org.allaymc.api.entity.component.EntityContainerHolderComponent;
 import org.allaymc.api.entity.component.EntityPhysicsComponent;
 import org.allaymc.api.entity.data.EntityAnimation;
 import org.allaymc.api.entity.effect.EffectInstance;
+import org.allaymc.api.entity.interfaces.EntityLiving;
 import org.allaymc.api.entity.interfaces.EntityPlayer;
 import org.allaymc.api.item.enchantment.EnchantOption;
 import org.allaymc.api.math.location.Location3dc;
@@ -64,6 +65,14 @@ public interface WorldViewer extends PrimitiveShapeViewer {
      * Presents the supplied entity's current metadata to this viewer.
      */
     void viewEntityState(Entity entity);
+
+    /**
+     * Presents the supplied living entity's current and maximum health as an
+     * entity attribute update. The default implementation sends no packet so
+     * existing viewers remain compatible; protocol viewers should override it.
+     */
+    default void viewEntityHealth(EntityLiving entity) {
+    }
 
     /**
      * Presents the main-hand equipment of the supplied container-holding

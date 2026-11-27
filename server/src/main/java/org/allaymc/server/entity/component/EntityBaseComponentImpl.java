@@ -13,6 +13,7 @@ import org.allaymc.api.entity.component.EntityBaseComponent;
 import org.allaymc.api.entity.component.EntityPhysicsComponent;
 import org.allaymc.api.entity.data.EntityAnimation;
 import org.allaymc.api.entity.interfaces.EntityPlayer;
+import org.allaymc.api.item.ItemStack;
 import org.allaymc.api.entity.property.type.*;
 import org.allaymc.api.entity.type.EntityType;
 import org.allaymc.api.eventbus.event.entity.EntityMoveEvent;
@@ -43,6 +44,7 @@ import org.allaymc.server.component.annotation.ComponentObject;
 import org.allaymc.server.component.annotation.Manager;
 import org.allaymc.server.component.ComponentLifecycle;
 import org.allaymc.server.entity.component.event.*;
+import org.allaymc.server.entity.component.animal.TameableAnimalInteraction;
 import org.allaymc.server.pdc.AllayPersistentDataContainer;
 import org.allaymc.server.scheduler.AllayScheduler;
 import org.cloudburstmc.nbt.NbtMap;
@@ -1193,6 +1195,15 @@ public class EntityBaseComponentImpl implements EntityBaseComponent, ComponentLi
     @Override
     public void applyAction(EntityAction action) {
         forEachViewers(viewer -> viewer.viewEntityAction(thisEntity, action));
+    }
+
+    /**
+     * Delegates Wolf and Cat taming or owner commands to their shared interaction handler. Other entity types retain
+     * the API default refusal, and accepted item mutations remain within the player's ordinary inventory path.
+     */
+    @Override
+    public boolean onInteract(EntityPlayer player, ItemStack itemStack) {
+        return TameableAnimalInteraction.handle(thisEntity, player, itemStack);
     }
 
     /**

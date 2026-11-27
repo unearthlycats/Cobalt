@@ -48,8 +48,28 @@ import org.allaymc.server.entity.impl.EntityZombiePigmanImpl;
 import org.allaymc.server.entity.impl.EntityZombieVillagerImpl;
 import org.allaymc.server.entity.impl.EntityZombieVillagerV2Impl;
 
+/**
+ * {@code EntityTypeDefaultInitializer} fills entity-type references that specialized registration did not assign.
+ * It installs reusable ambient AI compositions for generic land mobs before creating inert base-entity fallbacks.
+ *
+ * <p>
+ * {@code EntityTypeRegistryPopulator} runs specialized initialization first, so these defaults must preserve every
+ * reference that already has a species-specific implementation. Ambient land-mob defaults therefore check each
+ * reference before assigning a component-backed type, and the remaining fallback entries retain their original
+ * generic implementations. Each ambient type delegates health, movement, ticking, and orientation to standard
+ * components while its profile supplies species-specific pacing; combat and special abilities remain owned by
+ * specialized registrations rather than being guessed in this fallback layer.
+ */
 public final class EntityTypeDefaultInitializer {
+    /**
+     * Initializes ambient land-mob types first, then fills every remaining null entity reference.
+     * Specialized registrations are retained, and unresolved non-mob types keep their existing base or projectile
+     * implementations.
+     */
     public static void init() {
+        initAmbientSpatialTypes();
+        initAmbientLandMobTypes();
+        initSkeletonFamilyTypes();
         if (EntityTypes.AGENT == null) {
             EntityTypes.AGENT = AllayEntityType
                             .builder()
@@ -865,6 +885,246 @@ public final class EntityTypeDefaultInitializer {
                             .builder(EntityZombieVillagerV2Impl.class)
                             .vanillaEntity(EntityId.ZOMBIE_VILLAGER_V2)
                             .build();
+        }
+    }
+
+    /**
+     * Creates typed skeleton-family entities that preserve their public API
+     * interfaces while adding living, undead, physics, and ranged AI components.
+     */
+    private static void initSkeletonFamilyTypes() {
+        if (EntityTypes.SKELETON != null
+                && EntityTypes.STRAY != null
+                && EntityTypes.BOGGED != null
+                && EntityTypes.WITHER_SKELETON != null) {
+            return;
+        }
+        var types = SkeletonFamilyTypeFactory.createTypes();
+        if (EntityTypes.SKELETON == null) {
+            EntityTypes.SKELETON = types.skeleton();
+        }
+        if (EntityTypes.STRAY == null) {
+            EntityTypes.STRAY = types.stray();
+        }
+        if (EntityTypes.BOGGED == null) {
+            EntityTypes.BOGGED = types.bogged();
+        }
+        if (EntityTypes.WITHER_SKELETON == null) {
+            EntityTypes.WITHER_SKELETON = types.witherSkeleton();
+        }
+    }
+
+    /**
+     * Assigns bounded 3D ambient AI to generic aquatic and aerial mob references
+     * that specialized initialization did not already preserve.
+     */
+    private static void initAmbientSpatialTypes() {
+        if (EntityTypes.ALLAY == null) {
+            EntityTypes.ALLAY = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.ALLAY, AmbientLandMobTypeFactory.SpatialDomain.AERIAL,
+                    20, 0.10f, 10, 5, 130);
+        }
+        if (EntityTypes.AXOLOTL == null) {
+            EntityTypes.AXOLOTL = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.AXOLOTL, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    14, 0.10f, 8, 3, 110);
+        }
+        if (EntityTypes.BAT == null) {
+            EntityTypes.BAT = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.BAT, AmbientLandMobTypeFactory.SpatialDomain.AERIAL,
+                    AmbientLandMobTypeFactory.SpatialProfile.BAT,
+                    6, 0.07f, 8, 4, 150);
+        }
+        if (EntityTypes.BEE == null) {
+            EntityTypes.BEE = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.BEE, AmbientLandMobTypeFactory.SpatialDomain.AERIAL,
+                    10, 0.12f, 12, 5, 95);
+        }
+        if (EntityTypes.BLAZE == null) {
+            EntityTypes.BLAZE = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.BLAZE, AmbientLandMobTypeFactory.SpatialDomain.AERIAL,
+                    20, 0.10f, 9, 4, 120);
+        }
+        if (EntityTypes.COD == null) {
+            EntityTypes.COD = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.COD, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    3, 0.10f, 8, 3, 80);
+        }
+        if (EntityTypes.DOLPHIN == null) {
+            EntityTypes.DOLPHIN = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.DOLPHIN, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    10, 0.14f, 12, 4, 100);
+        }
+        if (EntityTypes.ELDER_GUARDIAN == null) {
+            EntityTypes.ELDER_GUARDIAN = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.ELDER_GUARDIAN, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    AmbientLandMobTypeFactory.SpatialProfile.ELDER_GUARDIAN,
+                    80, 0.08f, 10, 3, 150);
+        }
+        if (EntityTypes.GHAST == null) {
+            EntityTypes.GHAST = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.GHAST, AmbientLandMobTypeFactory.SpatialDomain.AERIAL,
+                    10, 0.08f, 14, 7, 160);
+        }
+        if (EntityTypes.GLOW_SQUID == null) {
+            EntityTypes.GLOW_SQUID = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.GLOW_SQUID, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    10, 0.08f, 7, 3, 140);
+        }
+        if (EntityTypes.GUARDIAN == null) {
+            EntityTypes.GUARDIAN = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.GUARDIAN, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    AmbientLandMobTypeFactory.SpatialProfile.GUARDIAN,
+                    30, 0.09f, 9, 3, 130);
+        }
+        if (EntityTypes.HAPPY_GHAST == null) {
+            EntityTypes.HAPPY_GHAST = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.HAPPY_GHAST, AmbientLandMobTypeFactory.SpatialDomain.AERIAL,
+                    40, 0.08f, 12, 5, 150);
+        }
+        if (EntityTypes.NAUTILUS == null) {
+            EntityTypes.NAUTILUS = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.NAUTILUS, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    15, 0.09f, 8, 3, 120);
+        }
+        if (EntityTypes.PARROT == null) {
+            EntityTypes.PARROT = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.PARROT, AmbientLandMobTypeFactory.SpatialDomain.AERIAL,
+                    6, 0.11f, 8, 4, 100);
+        }
+        if (EntityTypes.PUFFERFISH == null) {
+            EntityTypes.PUFFERFISH = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.PUFFERFISH, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    3, 0.07f, 6, 2, 140);
+        }
+        if (EntityTypes.SALMON == null) {
+            EntityTypes.SALMON = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.SALMON, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    3, 0.11f, 8, 3, 85);
+        }
+        if (EntityTypes.SQUID == null) {
+            EntityTypes.SQUID = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.SQUID, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    10, 0.08f, 7, 3, 140);
+        }
+        if (EntityTypes.TROPICALFISH == null) {
+            EntityTypes.TROPICALFISH = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.TROPICALFISH, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    3, 0.10f, 6, 2, 80);
+        }
+        if (EntityTypes.TADPOLE == null) {
+            EntityTypes.TADPOLE = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.TADPOLE, AmbientLandMobTypeFactory.SpatialDomain.AQUATIC,
+                    6, 0.08f, 5, 2, 120);
+        }
+        if (EntityTypes.VEX == null) {
+            EntityTypes.VEX = AmbientLandMobTypeFactory.createSpatial(
+                    EntityId.VEX, AmbientLandMobTypeFactory.SpatialDomain.AERIAL,
+                    14, 0.13f, 9, 5, 100);
+        }
+    }
+
+    /**
+     * Assigns ambient AI only to generic land-mob references that have no specialized registration.
+     * Each profile creates a fresh component-backed type, while already initialized types retain their existing
+     * component set, behavior group, and public entity implementation.
+     */
+    private static void initAmbientLandMobTypes() {
+        if (EntityTypes.ARMADILLO == null) {
+            EntityTypes.ARMADILLO = AmbientLandMobTypeFactory.create(EntityId.ARMADILLO, AmbientLandMobTypeFactory.Profile.ARMADILLO);
+        }
+        if (EntityTypes.CAT == null) {
+            EntityTypes.CAT = AmbientLandMobTypeFactory.create(EntityId.CAT, AmbientLandMobTypeFactory.Profile.CAT);
+        }
+        if (EntityTypes.FOX == null) {
+            EntityTypes.FOX = AmbientLandMobTypeFactory.create(EntityId.FOX, AmbientLandMobTypeFactory.Profile.FOX);
+        }
+        if (EntityTypes.MOOSHROOM == null) {
+            EntityTypes.MOOSHROOM = AmbientLandMobTypeFactory.create(EntityId.MOOSHROOM, AmbientLandMobTypeFactory.Profile.MOOSHROOM);
+        }
+        if (EntityTypes.OCELOT == null) {
+            EntityTypes.OCELOT = AmbientLandMobTypeFactory.create(EntityId.OCELOT, AmbientLandMobTypeFactory.Profile.OCELOT);
+        }
+        if (EntityTypes.RABBIT == null) {
+            EntityTypes.RABBIT = AmbientLandMobTypeFactory.create(EntityId.RABBIT, AmbientLandMobTypeFactory.Profile.RABBIT);
+        }
+        if (EntityTypes.SNIFFER == null) {
+            EntityTypes.SNIFFER = AmbientLandMobTypeFactory.create(EntityId.SNIFFER, AmbientLandMobTypeFactory.Profile.SNIFFER);
+        }
+        if (EntityTypes.ENDERMAN == null) {
+            EntityTypes.ENDERMAN = AmbientLandMobTypeFactory.create(EntityId.ENDERMAN, AmbientLandMobTypeFactory.Profile.ENDERMAN);
+        }
+        if (EntityTypes.GOAT == null) {
+            EntityTypes.GOAT = AmbientLandMobTypeFactory.create(EntityId.GOAT, AmbientLandMobTypeFactory.Profile.GOAT);
+        }
+        if (EntityTypes.PANDA == null) {
+            EntityTypes.PANDA = AmbientLandMobTypeFactory.create(EntityId.PANDA, AmbientLandMobTypeFactory.Profile.PANDA);
+        }
+        if (EntityTypes.PIGLIN == null) {
+            EntityTypes.PIGLIN = AmbientLandMobTypeFactory.create(EntityId.PIGLIN, AmbientLandMobTypeFactory.Profile.PIGLIN);
+        }
+        if (EntityTypes.POLAR_BEAR == null) {
+            EntityTypes.POLAR_BEAR = AmbientLandMobTypeFactory.create(EntityId.POLAR_BEAR, AmbientLandMobTypeFactory.Profile.POLAR_BEAR);
+        }
+        if (EntityTypes.SPIDER == null) {
+            EntityTypes.SPIDER = AmbientLandMobTypeFactory.create(EntityId.SPIDER, AmbientLandMobTypeFactory.Profile.SPIDER);
+        }
+        if (EntityTypes.WOLF == null) {
+            EntityTypes.WOLF = AmbientLandMobTypeFactory.create(EntityId.WOLF, AmbientLandMobTypeFactory.Profile.WOLF);
+        }
+        if (EntityTypes.CAMEL_HUSK == null) {
+            EntityTypes.CAMEL_HUSK = AmbientLandMobTypeFactory.create(EntityId.CAMEL_HUSK, AmbientLandMobTypeFactory.Profile.CAMEL_HUSK);
+        }
+        if (EntityTypes.CAVE_SPIDER == null) {
+            EntityTypes.CAVE_SPIDER = AmbientLandMobTypeFactory.create(EntityId.CAVE_SPIDER, AmbientLandMobTypeFactory.Profile.CAVE_SPIDER);
+        }
+        if (EntityTypes.CREEPER == null) {
+            EntityTypes.CREEPER = AmbientLandMobTypeFactory.create(EntityId.CREEPER, AmbientLandMobTypeFactory.Profile.CREEPER);
+        }
+        if (EntityTypes.ENDERMITE == null) {
+            EntityTypes.ENDERMITE = AmbientLandMobTypeFactory.create(EntityId.ENDERMITE, AmbientLandMobTypeFactory.Profile.ENDERMITE);
+        }
+        if (EntityTypes.EVOCATION_ILLAGER == null) {
+            EntityTypes.EVOCATION_ILLAGER = AmbientLandMobTypeFactory.create(EntityId.EVOCATION_ILLAGER, AmbientLandMobTypeFactory.Profile.EVOKER);
+        }
+        if (EntityTypes.HOGLIN == null) {
+            EntityTypes.HOGLIN = AmbientLandMobTypeFactory.create(EntityId.HOGLIN, AmbientLandMobTypeFactory.Profile.HOGLIN);
+        }
+        if (EntityTypes.PARCHED == null) {
+            EntityTypes.PARCHED = AmbientLandMobTypeFactory.create(EntityId.PARCHED, AmbientLandMobTypeFactory.Profile.PARCHED);
+        }
+        if (EntityTypes.PIGLIN_BRUTE == null) {
+            EntityTypes.PIGLIN_BRUTE = AmbientLandMobTypeFactory.create(EntityId.PIGLIN_BRUTE, AmbientLandMobTypeFactory.Profile.PIGLIN_BRUTE);
+        }
+        if (EntityTypes.PILLAGER == null) {
+            EntityTypes.PILLAGER = AmbientLandMobTypeFactory.create(EntityId.PILLAGER, AmbientLandMobTypeFactory.Profile.PILLAGER);
+        }
+        if (EntityTypes.RAVAGER == null) {
+            EntityTypes.RAVAGER = AmbientLandMobTypeFactory.create(EntityId.RAVAGER, AmbientLandMobTypeFactory.Profile.RAVAGER);
+        }
+        if (EntityTypes.SILVERFISH == null) {
+            EntityTypes.SILVERFISH = AmbientLandMobTypeFactory.create(EntityId.SILVERFISH, AmbientLandMobTypeFactory.Profile.SILVERFISH);
+        }
+        if (EntityTypes.VINDICATOR == null) {
+            EntityTypes.VINDICATOR = AmbientLandMobTypeFactory.create(EntityId.VINDICATOR, AmbientLandMobTypeFactory.Profile.VINDICATOR);
+        }
+        if (EntityTypes.WITCH == null) {
+            EntityTypes.WITCH = AmbientLandMobTypeFactory.create(EntityId.WITCH, AmbientLandMobTypeFactory.Profile.WITCH);
+        }
+        if (EntityTypes.COPPER_GOLEM == null) {
+            EntityTypes.COPPER_GOLEM = AmbientLandMobTypeFactory.create(EntityId.COPPER_GOLEM, AmbientLandMobTypeFactory.Profile.COPPER_GOLEM);
+        }
+        if (EntityTypes.IRON_GOLEM == null) {
+            EntityTypes.IRON_GOLEM = AmbientLandMobTypeFactory.create(EntityId.IRON_GOLEM, AmbientLandMobTypeFactory.Profile.IRON_GOLEM);
+        }
+        if (EntityTypes.SNOW_GOLEM == null) {
+            EntityTypes.SNOW_GOLEM = AmbientLandMobTypeFactory.create(EntityId.SNOW_GOLEM, AmbientLandMobTypeFactory.Profile.SNOW_GOLEM);
+        }
+        if (EntityTypes.VILLAGER == null) {
+            EntityTypes.VILLAGER = AmbientLandMobTypeFactory.create(EntityId.VILLAGER, AmbientLandMobTypeFactory.Profile.VILLAGER);
+        }
+        if (EntityTypes.WANDERING_TRADER == null) {
+            EntityTypes.WANDERING_TRADER = AmbientLandMobTypeFactory.create(EntityId.WANDERING_TRADER, AmbientLandMobTypeFactory.Profile.WANDERING_TRADER);
         }
     }
 }

@@ -14,6 +14,8 @@ Unless otherwise specified, any version comparison below is the comparison of th
 
 ### Added
 
+- (API) Added `BehaviorControl` claims for movement, look, target, and jump ownership, with explicit empty-claim
+  arbitration and priority-based interruption of conflicting AI behaviors.
 - (API) Added `FormViewer.updateForm(Form)`, which redraws a form the viewer has open by sending it again with its
   form id.
 - (API) Added `@GenerateImpl` and the `processor` annotation-processor module to generate composed `*Impl` delegation
@@ -36,6 +38,8 @@ Unless otherwise specified, any version comparison below is the comparison of th
 
 ### Fixed
 
+- AI behavior start, execution, stop, and interruption failures no longer leave scheduler controls permanently held;
+  cleanup errors remain visible alongside the original failure.
 - Tipped arrow with infinity now can be picked up.
 - Stairs now form and refresh inner and outer corners when placed or when neighboring blocks change.
 - 1.26.50+ clients get the jigsaw structure data they require before `StartGamePacket`, sent with empty rules like

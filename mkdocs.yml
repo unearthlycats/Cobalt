@@ -159,6 +159,7 @@ nav:
       - Version of Allay: development/version-of-allay.md
       - Chunk Freezing Issue: development/chunk-freezing-issue.md
       - Component Injection System: development/component-injection-system.md
+      - Entity AI Status: development/entity-ai-status.md
 
   - Javadoc: https://javadoc.io/doc/org.allaymc.allay/api/latest/index.html
 

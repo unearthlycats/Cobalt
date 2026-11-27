@@ -1,5 +1,6 @@
 package org.allaymc.server.entity.ai.route.finder;
 
+import org.allaymc.api.block.data.BlockTags;
 import org.allaymc.api.block.dto.Block;
 import org.allaymc.api.entity.ai.route.Node;
 import org.allaymc.api.entity.ai.route.RouteFinder;
@@ -307,14 +308,23 @@ public class FlatAStarRouteFinder implements RouteFinder {
     }
 
     /**
-     * Returns the support collision shape's top in world coordinates when
-     * available. Missing support or absent collision data falls back to the
-     * supplied integer standing level, preserving a usable waypoint height for
-     * accepted custom evaluations.
+     * Selects a route waypoint height from the support block's movement domain.
+     * Ground collision shapes use their world-space top, while missing support
+     * data retains the integer level accepted by a custom evaluator.
+     *
+     * <p>
+     * Water is accepted as support by the walking evaluator so ground mobs can
+     * enter shallow fluid, but its non-colliding surface is not a walkable
+     * ledge. Returning the fluid cell's own Y keeps the waypoint at the mob's
+     * current level; returning the level above it would make the controller
+     * request an unnecessary jump on every water entry.
      */
     protected double computeStandingY(int x, int y, int z, Dimension dimension) {
         var groundBlock = dimension.getBlockState(x, y - 1, z);
         if (groundBlock != null) {
+            if (groundBlock.getBlockType().hasBlockTag(BlockTags.WATER)) {
+                return y - 1;
+            }
             var data = groundBlock.getBlockStateData();
             if (data.hasCollision()) {
                 return (y - 1) + data.collisionShape().unionAABB().maxY();

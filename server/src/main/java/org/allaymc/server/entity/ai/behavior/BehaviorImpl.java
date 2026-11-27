@@ -1,16 +1,29 @@
 package org.allaymc.server.entity.ai.behavior;
 
 import lombok.Getter;
+import org.allaymc.api.entity.ai.behavior.BehaviorControl;
 import org.allaymc.api.entity.ai.behavior.BehaviorEvaluator;
 import org.allaymc.api.entity.ai.behavior.BehaviorExecutor;
 import org.allaymc.api.entity.interfaces.EntityIntelligent;
+
+import java.util.Arrays;
+import java.util.Set;
 
 /**
  * {@code BehaviorImpl} pairs one evaluator with one executor and exposes
  * immutable scheduling metadata. Evaluation delegates to {@code evaluator},
  * while execution and lifecycle callbacks delegate to {@code executor}; the
  * constructor and builder retain both collaborators without validation or
- * copying.
+ * copying. Its immutable control claims let the behavior group arbitrate shared
+ * movement, look, target, and jump resources without inspecting executor types.
+ *
+ * <p>
+ * The legacy constructors preserve priority-only arbitration, while the
+ * controls constructor opts in even when its set is empty. The builder tracks
+ * whether {@code controls} was called so a no-claim behavior can intentionally
+ * run concurrently without being confused with an unmigrated legacy behavior.
+ * A nonempty set is copied once and exposed immutably, so active ownership does
+ * not change if a caller later mutates its input collection or reuses the builder.
  *
  * @author daoge_cmd
  */
@@ -37,6 +50,16 @@ public class BehaviorImpl extends AbstractBehavior {
      * Eligibility check interval in ticks.
      */
     protected final int period;
+    /**
+     * Exclusive scheduler resources owned during active execution.
+     */
+    protected final Set<BehaviorControl> controls;
+
+    /**
+     * {@code controlArbitrationEnabled} distinguishes an explicit empty claim
+     * set from legacy behavior that has not opted into resource arbitration.
+     */
+    protected final boolean controlArbitrationEnabled;
 
     /**
      * Creates a behavior retaining the supplied delegates and scheduling
@@ -45,11 +68,53 @@ public class BehaviorImpl extends AbstractBehavior {
      * or composite.
      */
     public BehaviorImpl(BehaviorExecutor executor, BehaviorEvaluator evaluator, int priority, int weight, int period) {
+        this(executor, evaluator, priority, weight, period, Set.of(), false);
+    }
+
+    /**
+     * Creates a behavior with explicit exclusive controls for scheduler
+     * conflict resolution. Evaluator and executor references are retained
+     * directly, while controls are copied into an immutable set. An empty set
+     * still opts into control arbitration, allowing the scheduler to distinguish
+     * intentional independence from an omitted legacy declaration. Missing
+     * delegates remain the caller's responsibility.
+     */
+    public BehaviorImpl(
+            BehaviorExecutor executor,
+            BehaviorEvaluator evaluator,
+            int priority,
+            int weight,
+            int period,
+            Set<BehaviorControl> controls
+    ) {
+        this(executor, evaluator, priority, weight, period, controls, true);
+    }
+
+    /**
+     * Creates a behavior with the supplied arbitration mode and immutable
+     * claims. The private legacy path preserves old constructor semantics, while
+     * the explicit builder path opts into resource arbitration even for an empty
+     * set. Keeping that distinction in one stored flag prevents later scheduling
+     * from inferring intent from claim count; otherwise no-claim built-ins would
+     * be mistaken for legacy behaviors and would block independent lower-
+     * priority work.
+     */
+    private BehaviorImpl(
+            BehaviorExecutor executor,
+            BehaviorEvaluator evaluator,
+            int priority,
+            int weight,
+            int period,
+            Set<BehaviorControl> controls,
+            boolean controlArbitrationEnabled
+    ) {
         this.executor = executor;
         this.evaluator = evaluator;
         this.priority = priority;
         this.weight = weight;
         this.period = period;
+        this.controls = Set.copyOf(controls);
+        this.controlArbitrationEnabled = controlArbitrationEnabled;
     }
 
     /**
@@ -119,6 +184,16 @@ public class BehaviorImpl extends AbstractBehavior {
     }
 
     /**
+     * Returns whether construction explicitly enabled resource arbitration.
+     * Empty claims remain opted in, so unrelated ordinary behaviors may run
+     * concurrently instead of triggering the legacy global priority rule.
+     */
+    @Override
+    public boolean usesControlArbitration() {
+        return controlArbitrationEnabled;
+    }
+
+    /**
      * {@code Builder} collects delegates and scheduling metadata for a {@code
      * BehaviorImpl}.
      */
@@ -143,6 +218,11 @@ public class BehaviorImpl extends AbstractBehavior {
          * Selected evaluation interval in ticks.
          */
         private int period = 1;
+        /**
+         * A null value means no controls call was made; an empty set means
+         * explicit arbitration with no exclusive resource claims.
+         */
+        private Set<BehaviorControl> controls;
 
         /**
          * Stores the execution delegate and returns this mutable behavior
@@ -190,13 +270,28 @@ public class BehaviorImpl extends AbstractBehavior {
         }
 
         /**
+         * Stores the exclusive controls claimed by the configured behavior.
+         * Repeated controls collapse into one claim, and calling this method
+         * without arguments explicitly opts into arbitration with no exclusive
+         * claims. The built behavior retains an immutable copy, so later builder
+         * changes cannot alter active ownership.
+         */
+        public Builder controls(BehaviorControl... controls) {
+            this.controls = Set.copyOf(Arrays.asList(controls));
+            return this;
+        }
+
+        /**
          * Creates a behavior from the currently collected values without
          * validation. Unspecified delegates remain {@code null}, priority
-         * defaults to zero, and weight and evaluation period each default to
-         * one.
+         * defaults to zero, weight and evaluation period each default to one,
+         * and an omitted controls call preserves legacy arbitration.
          */
         public BehaviorImpl build() {
-            return new BehaviorImpl(executor, evaluator, priority, weight, period);
+            if (controls == null) {
+                return new BehaviorImpl(executor, evaluator, priority, weight, period);
+            }
+            return new BehaviorImpl(executor, evaluator, priority, weight, period, controls);
         }
     }
 }

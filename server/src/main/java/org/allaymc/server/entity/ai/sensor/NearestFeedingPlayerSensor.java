@@ -33,6 +33,10 @@ public class NearestFeedingPlayerSensor implements Sensor {
      * Sensing interval in group ticks.
      */
     protected final int period;
+    /**
+     * Whether feeding players must remain visibly reachable to the animal.
+     */
+    protected final boolean requireLineOfSight;
 
     /**
      * Creates a sensor retaining the supplied radii and sensing interval
@@ -40,8 +44,18 @@ public class NearestFeedingPlayerSensor implements Sensor {
      * while the behavior group treats nonpositive periods as due every tick.
      */
     public NearestFeedingPlayerSensor(double range, int period) {
+        this(range, period, true);
+    }
+
+    /**
+     * Creates a feeding sensor retaining range, interval, and visibility policy.
+     * The visibility option is primarily useful for explicit compatibility
+     * configurations that intentionally preserve through-wall detection.
+     */
+    public NearestFeedingPlayerSensor(double range, int period, boolean requireLineOfSight) {
         this.range = range;
         this.period = period;
+        this.requireLineOfSight = requireLineOfSight;
     }
 
     /**
@@ -85,6 +99,7 @@ public class NearestFeedingPlayerSensor implements Sensor {
 
             double distSq = loc.distanceSquared(playerEntity.getLocation());
             if (distSq > rangeSq) continue;
+            if (requireLineOfSight && !EntityPerception.hasLineOfSight(entity, playerEntity)) continue;
 
             var itemInHand = playerEntity.getItemInHand();
             if (itemInHand == null || !animal.isBreedingItem(itemInHand)) continue;

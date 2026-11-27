@@ -202,9 +202,22 @@ public class EntityLivingComponentImpl implements EntityLivingComponent {
      * events or access injected owner components.
      */
     public EntityLivingComponentImpl() {
+        this(DEFAULT_MAX_HEALTH, DEFAULT_MAX_HEALTH);
+    }
+
+    /**
+     * Creates a fresh living component with the supplied current and maximum health values.
+     * Direct initialization avoids health-change events before dependency injection binds the owning entity; both
+     * values are retained without range validation.
+     *
+     * @param initialHealth initial current health, in damage points
+     * @param initialMaxHealth initial maximum health, in damage points
+     */
+    public EntityLivingComponentImpl(float initialHealth, float initialMaxHealth) {
         this.effects = new HashMap<>();
         this.airSupplyTicks = this.airSupplyMaxTicks = DEFAULT_MAX_AIR_SUPPLY;
-        this.health = this.maxHealth = DEFAULT_MAX_HEALTH;
+        this.health = initialHealth;
+        this.maxHealth = initialMaxHealth;
     }
 
     /**
@@ -841,7 +854,8 @@ public class EntityLivingComponentImpl implements EntityLivingComponent {
      * Proposes clamped health through a cancellable health-change event.
      * Positive values below one become zero before dispatch so the initial
      * proposal does not retain the client's fractional-death mismatch. The
-     * accepted listener value is stored directly without another clamp.
+     * accepted listener value is stored directly without another clamp, then
+     * sent to current viewers when it differs from the previous health.
      */
     @Override
     public void setHealth(float value) {
@@ -858,18 +872,38 @@ public class EntityLivingComponentImpl implements EntityLivingComponent {
             return;
         }
 
-        this.health = event.getNewHealth();
+        var newHealth = event.getNewHealth();
+        if (this.health != newHealth) {
+            this.health = newHealth;
+            broadcastHealth();
+        }
     }
 
     /**
      * Replaces maximum health and directly lowers current health to that value
      * when needed. This setter does not dispatch the health-change event or
      * validate positivity, unlike the normal current-health proposal path.
+     * Attached entities send the resulting health attribute to their viewers.
      */
     @Override
     public void setMaxHealth(float maxHealth) {
+        var changed = this.maxHealth != maxHealth;
         this.maxHealth = maxHealth;
         this.health = Math.min(this.health, this.maxHealth);
+        if (changed) {
+            broadcastHealth();
+        }
+    }
+
+    /**
+     * Sends current and maximum health to viewers after an attached entity's
+     * health state changes. Constructors can call {@code setMaxHealth} before
+     * component injection, so an unattached component has no viewers to notify.
+     */
+    protected void broadcastHealth() {
+        if (thisEntity != null) {
+            thisEntity.forEachViewers(viewer -> viewer.viewEntityHealth(thisEntity));
+        }
     }
 
     /**

@@ -40,9 +40,9 @@ public final class EntityControlHelper {
     }
 
     /**
-     * Clears the move target and both current movement segment endpoints. This
-     * helper does not cancel an outstanding asynchronous search or erase the
-     * behavior group's cached route nodes.
+     * Clears the move target and both current movement segment endpoints. The
+     * next behavior-group route phase invalidates cached nodes and rejects
+     * pending results, but this helper does not cancel an already running search.
      */
     public static void removeRouteTarget(EntityIntelligent entity) {
         entity.getMemoryStorage().clear(MemoryTypes.MOVE_TARGET);

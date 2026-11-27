@@ -2,9 +2,9 @@ package org.allaymc.server.entity.ai.behaviorgroup;
 
 import lombok.Builder;
 import lombok.Getter;
-import lombok.Setter;
 import lombok.Singular;
 import org.allaymc.api.entity.ai.behavior.Behavior;
+import org.allaymc.api.entity.ai.behavior.BehaviorControl;
 import org.allaymc.api.entity.ai.behavior.BehaviorState;
 import org.allaymc.api.entity.ai.behaviorgroup.BehaviorGroup;
 import org.allaymc.api.entity.ai.controller.Controller;
@@ -24,20 +24,29 @@ import java.util.*;
 /**
  * {@code BehaviorGroupImpl} coordinates sensing, behavior activation,
  * execution, routing, and controllers for one intelligent entity. Core
- * behaviors start independently; ordinary behaviors run together at the highest
- * active priority and yield only to strictly higher eligible priorities. Period
- * counters advance only for behaviors that are not running, so an active
- * behavior stops through execution rather than repeated eligibility checks.
+ * behaviors and ordinary behaviors may coexist when their declared controls do
+ * not overlap. A strictly higher-priority behavior interrupts only conflicting
+ * work; equal-priority conflicts retain the earlier active behavior. Ordinary
+ * behaviors that have not opted into control arbitration retain legacy
+ * priority-only arbitration, while explicit empty claims remain independent.
  *
  * <p>
  * AI processing queues sequential world work in {@code syncedActions}, which
  * the entity component drains during its sequential tick. Route searches run in
- * the server's virtual thread pool, while AI ticks consume the published route
- * and advance movement segments before controllers run. {@code routeFinding}
- * limits outstanding submissions, but search results are accepted without
- * checking whether the target changed. Callers must respect the entity tick
- * phases; the route fields and action queue do not provide general concurrent
- * access protection.
+ * the server's virtual thread pool, while AI ticks consume published nodes and
+ * advance movement segments before controllers run. Each published route is
+ * tied to the move-target reference and a coordinate snapshot; a changed
+ * target or explicit refresh discards old nodes before controllers can follow
+ * them, while valid paths remain in use until exhausted.
+ *
+ * <p>
+ * An asynchronous result must still match the captured target reference,
+ * coordinates, and route generation before publication. This prevents a slow
+ * search for an interrupted behavior from replacing a newer decision, including
+ * when both destinations have equal coordinates. The generation and route
+ * publication fields coordinate this specific search lifecycle, not arbitrary
+ * concurrent access to all group state; callers must preserve entity tick
+ * phase ordering and use {@code syncedActions} for sequential world work.
  *
  * @author daoge_cmd
  */
@@ -45,16 +54,21 @@ import java.util.*;
 public class BehaviorGroupImpl implements BehaviorGroup {
 
     /**
-     * {@code ROUTE_UPDATE_CYCLE} sets the active route refresh interval in AI
-     * ticks so existing paths can react to changed blocks.
-     */
-    protected static final int ROUTE_UPDATE_CYCLE = 20;
-    /**
-     * {@code INACTIVE_ROUTE_MULTIPLIER} lengthens the refresh interval for
-     * inactive entities, reducing how often their existing paths request
-     * another search.
+     * {@code INACTIVE_ROUTE_MULTIPLIER} lengthens empty-route retry delays for
+     * inactive entities, reducing repeated failed searches.
      */
     protected static final int INACTIVE_ROUTE_MULTIPLIER = 4;
+    /**
+     * {@code ROUTE_RETRY_CYCLE} limits failed route searches to one attempt
+     * per interval. Active and inactive entities scale this interval according
+     * to their activity state.
+     */
+    protected static final int ROUTE_RETRY_CYCLE = 20;
+    /**
+     * {@code ROUTE_RETRY_BACKOFF_MAX_LEVEL} caps failed-search delay at four
+     * active retry cycles before a target change or successful route resets it.
+     */
+    protected static final int ROUTE_RETRY_BACKOFF_MAX_LEVEL = 2;
 
     /**
      * Core behavior configuration set.
@@ -93,11 +107,15 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     /**
      * {@code routeUpdateRequired} requests the next available search.
      * Submission clears the flag; requests raised while a search runs remain
-     * pending for a later tick.
+     * pending for a later tick and invalidate its current movement segment.
      */
     @Getter
-    @Setter
     protected boolean routeUpdateRequired;
+    /**
+     * A caller-requested refresh invalidates the current path before another
+     * controller can follow its segment.
+     */
+    protected transient boolean routeResetRequested;
     /**
      * {@code routeFinding} marks an outstanding search and is cleared in its
      * {@code finally} block. Other route state is not guarded by an equivalent
@@ -105,21 +123,48 @@ public class BehaviorGroupImpl implements BehaviorGroup {
      */
     protected volatile boolean routeFinding;
 
-    // route holds published search nodes, nodeIndex identifies the next node, and
-    // routeUpdateTick counts ticks with remaining nodes. Search completion replaces
-    // route and resets nodeIndex while AI ticks consume those fields.
+    // route holds published search nodes and nodeIndex identifies the next node.
+    // Search completion replaces route and resets nodeIndex while AI ticks consume them.
     /**
      * Latest published route nodes.
      */
-    protected transient List<Node> route;
+    protected transient volatile List<Node> route;
     /**
      * Next unconsumed route index.
      */
-    protected transient int nodeIndex;
+    protected transient volatile int nodeIndex;
     /**
-     * Existing route refresh tick counter.
+     * Counts ticks since the most recent failed or empty route search.
+     * It prevents unreachable destinations from submitting an asynchronous
+     * A* search on every AI tick.
      */
-    protected transient int routeUpdateTick;
+    protected transient volatile int routeRetryTick;
+    /**
+     * Consecutive empty route results for the current target, capped by
+     * {@code ROUTE_RETRY_BACKOFF_MAX_LEVEL}.
+     */
+    protected transient volatile int routeRetryFailures;
+    /**
+     * Target coordinates captured for the latest asynchronous search.
+     * Completion also checks target identity and {@code routeSearchGeneration}
+     * before publishing nodes, rejecting work invalidated by a newer decision.
+     */
+    protected transient volatile Vector3dc routeSearchTarget;
+    /**
+     * {@code routeTargetReference} identifies the target object associated with the cached route.
+     * A new reference invalidates route nodes even when its coordinates equal a previous behavior's destination.
+     */
+    protected transient Vector3dc routeTargetReference;
+    /**
+     * Coordinate snapshot associated with the cached route.
+     */
+    protected transient Vector3dc routeTargetSnapshot;
+    /**
+     * {@code routeSearchGeneration} advances when a target change invalidates cached nodes or an outstanding search.
+     * Search workers compare their captured value before publication; the volatile read also makes invalidation visible
+     * across AI and virtual-thread execution contexts.
+     */
+    protected transient volatile long routeSearchGeneration;
 
     /**
      * {@code memoryStorage} shares observations and control inputs across this
@@ -130,9 +175,8 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     @Getter
     protected MemoryStorage memoryStorage = new MemoryStorageImpl();
 
-    // sensorPeriodCounters, coreBehaviorPeriodCounters, and behaviorPeriodCounters
-    // count eligible ticks since the last observation or evaluation. setEntity
-    // replaces all three maps and creates empty running sets.
+    // Period counters follow configured behavior order so equal-priority
+    // candidates receive stable control arbitration across AI ticks.
     /**
      * Per-sensor elapsed group ticks.
      */
@@ -141,9 +185,8 @@ public class BehaviorGroupImpl implements BehaviorGroup {
      * Core and ordinary evaluation tick counters.
      */
     protected transient Map<Behavior, Integer> coreBehaviorPeriodCounters, behaviorPeriodCounters;
-    // runningCoreBehaviors ignores priority, while runningBehaviors contains peers
-    // at the current ordinary priority. Both sets retain active behaviors until
-    // execution finishes; only the ordinary set is replaced by higher priority.
+    // Both running sets record scheduler ownership. Claims arbitrate across them,
+    // and termination removes membership even when lifecycle cleanup fails.
     /**
      * Currently executing core behaviors.
      */
@@ -154,9 +197,9 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     protected transient Set<Behavior> runningBehaviors;
 
     /**
-     * {@code entity} identifies this group's tick target. {@code setEntity}
-     * replaces it and resets scheduling counters without clearing memories or
-     * invoking cleanup on previously running behaviors.
+     * {@code entity} identifies the single intelligent entity bound to this
+     * group. {@code setEntity} allows idempotent binding to this reference but
+     * rejects a different entity after initialization.
      */
     protected transient EntityIntelligent entity;
 
@@ -168,12 +211,48 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     protected final Queue<Runnable> syncedActions = new LinkedList<>();
 
     /**
-     * Assigns the entity and initializes fresh period counters and running
-     * sets. Existing memories, route state, and queued actions remain;
-     * previously running behaviors do not receive stop or interruption
-     * callbacks.
+     * Returns whether either active behavior set declares the supplied control.
+     * The query is used during the same AI tick after behavior execution, so
+     * controllers can yield only to claims that remain active for that tick.
+     *
+     * @throws NullPointerException if {@code control} is {@code null}
+     */
+    @Override
+    public boolean hasActiveControlClaim(BehaviorControl control) {
+        Objects.requireNonNull(control, "control");
+        return containsControlClaim(runningCoreBehaviors, control)
+                || containsControlClaim(runningBehaviors, control);
+    }
+
+    /**
+     * Searches one active set without allocating a combined behavior snapshot.
+     */
+    private static boolean containsControlClaim(Set<Behavior> behaviors, BehaviorControl control) {
+        if (behaviors == null) {
+            return false;
+        }
+        for (var behavior : behaviors) {
+            if (behavior.getControls().contains(control)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Binds this group to one entity and initializes fresh period counters.
+     * Rebinding the same entity is a no-op; binding a different entity after
+     * initialization throws {@link IllegalStateException} rather than dropping
+     * active behaviors without lifecycle cleanup. Callers must create one group
+     * per entity and must not share group instances.
      */
     public void setEntity(EntityIntelligent entity) {
+        if (this.entity == entity) {
+            return;
+        }
+        if (this.entity != null) {
+            throw new IllegalStateException("BehaviorGroupImpl is already bound to another entity");
+        }
         this.entity = entity;
         initPeriodCounters();
     }
@@ -231,20 +310,22 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     }
 
     /**
-     * Resets sensor and behavior timers and creates empty running sets. This
-     * operation does not stop prior behavior instances or reset their stored
-     * state, so callers must handle any reassignment cleanup separately.
+     * Resets sensor and behavior timers and creates empty running sets. The base
+     * implementation calls this during the group's first entity binding, before
+     * any behavior can start; callers must not use it to reset an active group.
      */
     protected void initPeriodCounters() {
+        routeRetryTick = 0;
+        routeRetryFailures = 0;
         sensorPeriodCounters = new HashMap<>();
         for (var sensor : sensors) {
             sensorPeriodCounters.put(sensor, 0);
         }
-        coreBehaviorPeriodCounters = new HashMap<>();
+        coreBehaviorPeriodCounters = new LinkedHashMap<>();
         for (var behavior : coreBehaviors) {
             coreBehaviorPeriodCounters.put(behavior, 0);
         }
-        behaviorPeriodCounters = new HashMap<>();
+        behaviorPeriodCounters = new LinkedHashMap<>();
         for (var behavior : behaviors) {
             behaviorPeriodCounters.put(behavior, 0);
         }
@@ -271,154 +352,267 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     }
 
     /**
-     * Starts due eligible core behaviors without ordinary priority competition.
-     * Running core behaviors are skipped without advancing their evaluation
-     * counters, and each new activation invokes {@code onStart} before setting
-     * {@code ACTIVE} and joining the running set.
+     * Starts due eligible core behaviors while respecting control claims from
+     * every active behavior. Running core behaviors are skipped without
+     * advancing their evaluation counters, and higher-priority conflicting
+     * work may interrupt an active core behavior before replacement activation.
+     *
+     * <p>
+     * Core behaviors retain their independent configured set, but their declared
+     * resources participate in the same arbitration as ordinary behaviors.
+     * This lets an ambient core task yield its look or movement claim without
+     * making unrelated core tasks compete. A blocked candidate keeps its period
+     * reset and is reconsidered on its next configured evaluation interval.
      */
     protected void evaluateCoreBehaviors(EntityIntelligent entity) {
         if (coreBehaviorPeriodCounters == null) return;
-        for (var entry : coreBehaviorPeriodCounters.entrySet()) {
-            var behavior = entry.getKey();
+        for (var behavior : coreBehaviors) {
             if (runningCoreBehaviors.contains(behavior)) continue;
-            int counter = entry.getValue() + 1;
+            int counter = coreBehaviorPeriodCounters.getOrDefault(behavior, 0) + 1;
             coreBehaviorPeriodCounters.put(behavior, counter);
             if (counter < behavior.getPeriod()) continue;
             coreBehaviorPeriodCounters.put(behavior, 0);
             if (behavior.evaluate(entity)) {
-                behavior.onStart(entity);
-                behavior.setBehaviorState(BehaviorState.ACTIVE);
-                runningCoreBehaviors.add(behavior);
+                tryStartBehavior(entity, behavior, runningCoreBehaviors);
             }
         }
     }
 
     /**
-     * Selects newly eligible ordinary behaviors relative to the current running
-     * priority. Timers advance only for stopped behaviors; each due evaluation
-     * resets its timer even when eligibility fails. The candidate set retains
-     * only the largest priority among successful evaluations in this pass.
+     * Starts due eligible ordinary behaviors in descending priority order.
+     * Timers advance only for stopped behaviors; each due evaluation resets its
+     * timer even when eligibility fails. Opted-in behaviors can coexist when
+     * their claims do not overlap; legacy priority conflicts remain between
+     * ordinary behaviors whenever either participant has not opted in.
+     * Conflicts are resolved against active work and candidates selected earlier
+     * in this pass.
      *
      * <p>
-     * Lower candidates leave the running set unchanged, equal candidates join
-     * existing peers, and higher candidates interrupt every running ordinary
-     * behavior before activation. The running priority comes from its first
-     * member, relying on prior selection to keep all members at the same
-     * priority. The group does not use behavior weights in this selection.
+     * Configured iteration order breaks equal-priority ties. A candidate may
+     * interrupt only lower-priority behaviors that claim one of the same
+     * controls; unrelated lower-priority work remains active. The group does
+     * not use behavior weights in this selection.
      */
     protected void evaluateBehaviors(EntityIntelligent entity) {
         if (behaviorPeriodCounters == null) return;
-        var evalSucceed = new HashSet<Behavior>();
-        int highestPriority = Integer.MIN_VALUE;
-        for (var entry : behaviorPeriodCounters.entrySet()) {
-            var behavior = entry.getKey();
+        var eligible = new ArrayList<Behavior>();
+        for (var behavior : behaviors) {
             if (runningBehaviors.contains(behavior)) continue;
-            int counter = entry.getValue() + 1;
+            int counter = behaviorPeriodCounters.getOrDefault(behavior, 0) + 1;
             behaviorPeriodCounters.put(behavior, counter);
             if (counter < behavior.getPeriod()) continue;
             behaviorPeriodCounters.put(behavior, 0);
             if (behavior.evaluate(entity)) {
-                if (behavior.getPriority() > highestPriority) {
-                    evalSucceed.clear();
-                    highestPriority = behavior.getPriority();
-                } else if (behavior.getPriority() < highestPriority) {
-                    continue;
-                }
-                evalSucceed.add(behavior);
+                eligible.add(behavior);
             }
         }
-        if (evalSucceed.isEmpty()) return;
-
-        var first = runningBehaviors.isEmpty() ? null : runningBehaviors.iterator().next();
-        int runningPriority = first != null ? first.getPriority() : Integer.MIN_VALUE;
-
-        if (highestPriority < runningPriority) {
-            // Lower candidates leave the current peers running because only a strictly
-            // higher priority may replace behavior work that has already started.
-        } else if (highestPriority > runningPriority) {
-            // Finish interruption callbacks before activating replacements so their cleanup
-            // can release memories that the new higher-priority behaviors will populate.
-            interruptRunningBehaviors(entity);
-            startBehaviors(entity, evalSucceed);
-        } else {
-            startBehaviors(entity, evalSucceed);
+        eligible.sort(Comparator.comparingInt(Behavior::getPriority).reversed());
+        for (var behavior : eligible) {
+            tryStartBehavior(entity, behavior, runningBehaviors);
         }
     }
 
     /**
-     * Interrupts all ordinary behaviors before clearing their running set. Each
-     * callback runs before its behavior changes to {@code STOP}; callback
-     * failures propagate and can leave the transition partially completed.
+     * Starts one behavior after resolving every overlapping active control.
+     * The method first inspects all active owners, so it never interrupts one
+     * lower-priority behavior before discovering a different equal- or higher-
+     * priority owner that must block the candidate.
+     *
+     * <p>
+     * A strictly higher-priority candidate interrupts every conflicting lower
+     * owner before its own start callback runs; callbacks can therefore release
+     * shared memories before replacement setup publishes new intent. Equal-
+     * priority conflicts preserve the current owner, while independent claims
+     * remain concurrent. Legacy ordinary behaviors retain global priority
+     * conflicts whenever either participant has not opted into control
+     * arbitration. A failed interruption releases that owner before propagating
+     * the callback error, and a failed start receives interruption cleanup; any
+     * earlier preemptions remain stopped rather than being rolled back.
      */
-    protected void interruptRunningBehaviors(EntityIntelligent entity) {
-        for (var behavior : runningBehaviors) {
-            behavior.onInterrupt(entity);
-            behavior.setBehaviorState(BehaviorState.STOP);
+    protected void tryStartBehavior(
+            EntityIntelligent entity,
+            Behavior candidate,
+            Set<Behavior> destination
+    ) {
+        var conflicts = new ArrayList<Behavior>();
+        for (var active : allRunningBehaviors()) {
+            if (active == candidate) {
+                continue;
+            }
+            boolean controlsConflict = !Collections.disjoint(candidate.getControls(), active.getControls());
+            boolean legacyPriorityConflict = destination == runningBehaviors
+                    && runningBehaviors.contains(active)
+                    && (!candidate.usesControlArbitration() || !active.usesControlArbitration())
+                    && candidate.getPriority() != active.getPriority();
+            if (!controlsConflict && !legacyPriorityConflict) continue;
+            if (active.getPriority() >= candidate.getPriority()) {
+                return;
+            }
+            conflicts.add(active);
         }
-        runningBehaviors.clear();
+        for (var active : conflicts) {
+            interruptBehavior(entity, active);
+        }
+        try {
+            candidate.onStart(entity);
+            candidate.setBehaviorState(BehaviorState.ACTIVE);
+            destination.add(candidate);
+        } catch (RuntimeException | Error failure) {
+            terminateBehavior(entity, candidate, true, failure);
+            throw failure;
+        }
     }
 
     /**
-     * Starts each supplied ordinary behavior and adds it to the running set.
-     * {@code onStart} runs before the state changes to {@code ACTIVE}; callers
-     * select compatible priorities before invoking this helper.
+     * Returns active behaviors in core-then-ordinary order for control arbitration.
      */
-    protected void startBehaviors(EntityIntelligent entity, Set<Behavior> toStart) {
-        for (var behavior : toStart) {
-            behavior.onStart(entity);
-            behavior.setBehaviorState(BehaviorState.ACTIVE);
-            runningBehaviors.add(behavior);
-        }
+    protected List<Behavior> allRunningBehaviors() {
+        var active = new ArrayList<Behavior>(runningCoreBehaviors.size() + runningBehaviors.size());
+        active.addAll(runningCoreBehaviors);
+        active.addAll(runningBehaviors);
+        return active;
     }
 
     /**
-     * Executes each running core behavior and removes normal completions. A
-     * {@code false} execution result invokes {@code onStop} before the state
-     * changes to {@code STOP} and iterator removal completes.
+     * Routes priority preemption through the shared termination path. The path
+     * attempts interruption cleanup and the stopped-state transition before
+     * removing membership; callback failures propagate only after both running
+     * sets release the behavior, preventing a failed cleanup from retaining its
+     * claimed controls.
+     */
+    protected void interruptBehavior(EntityIntelligent entity, Behavior behavior) {
+        terminateBehavior(entity, behavior, true, null);
+    }
+
+    /**
+     * Executes active core behaviors through the shared failure-safe path.
+     * Completed or failed owners are removed even if callbacks throw, and the
+     * snapshot permits callbacks to alter scheduler membership without
+     * invalidating this pass.
      */
     protected void tickRunningCoreBehaviors(EntityIntelligent entity) {
-        if (runningCoreBehaviors == null) return;
-        var it = runningCoreBehaviors.iterator();
-        while (it.hasNext()) {
-            var behavior = it.next();
-            if (!behavior.execute(entity)) {
-                behavior.onStop(entity);
-                behavior.setBehaviorState(BehaviorState.STOP);
-                it.remove();
+        tickRunningBehaviors(entity, runningCoreBehaviors);
+    }
+
+    /**
+     * Executes active ordinary behaviors through the shared failure-safe path.
+     * Completed or failed owners are removed even if callbacks throw, and the
+     * primary executor failure remains visible when cleanup also fails.
+     */
+    protected void tickRunningBehaviors(EntityIntelligent entity) {
+        tickRunningBehaviors(entity, runningBehaviors);
+    }
+
+    /**
+     * Executes a stable snapshot of one running set and terminates each behavior
+     * after normal completion or an execution failure. A behavior removed by an
+     * earlier callback is skipped, and cleanup errors are attached to the
+     * original execution error rather than masking it. The snapshot matters
+     * because a lifecycle callback may interrupt another owner and mutate the
+     * live set during this pass. Removal occurs even when callbacks or state
+     * transitions fail, so scheduler membership cannot retain a failed owner.
+     */
+    private void tickRunningBehaviors(EntityIntelligent entity, Set<Behavior> running) {
+        if (running == null) return;
+        for (var behavior : new ArrayList<>(running)) {
+            if (!running.contains(behavior)) {
+                continue;
+            }
+            boolean shouldContinue;
+            try {
+                shouldContinue = behavior.execute(entity);
+            } catch (RuntimeException | Error failure) {
+                terminateBehavior(entity, behavior, true, failure);
+                throw failure;
+            }
+            if (!shouldContinue) {
+                terminateBehavior(entity, behavior, false, null);
             }
         }
     }
 
     /**
-     * Executes each running ordinary behavior and removes normal completions. A
-     * {@code false} execution result invokes {@code onStop} before the state
-     * changes to {@code STOP} and iterator removal completes.
+     * Runs the selected terminal callback, marks the behavior stopped, and
+     * removes it from both scheduler sets. On execution or start failure, the
+     * triggering exception remains primary and callback or state-transition
+     * failures are attached as suppressed exceptions. On normal completion or
+     * preemption, the first lifecycle failure propagates only after stop-state
+     * publication and set removal have been attempted. This ordering keeps
+     * callback errors visible without allowing failed cleanup to strand a
+     * control owner.
      */
-    protected void tickRunningBehaviors(EntityIntelligent entity) {
-        if (runningBehaviors == null) return;
-        var it = runningBehaviors.iterator();
-        while (it.hasNext()) {
-            var behavior = it.next();
-            if (!behavior.execute(entity)) {
+    private void terminateBehavior(
+            EntityIntelligent entity,
+            Behavior behavior,
+            boolean interrupted,
+            Throwable primaryFailure
+    ) {
+        Throwable failure = primaryFailure;
+        try {
+            if (interrupted) {
+                behavior.onInterrupt(entity);
+            } else {
                 behavior.onStop(entity);
-                behavior.setBehaviorState(BehaviorState.STOP);
-                it.remove();
+            }
+        } catch (RuntimeException | Error cleanupFailure) {
+            if (failure == null) {
+                failure = cleanupFailure;
+            } else if (failure != cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
             }
         }
+
+        try {
+            behavior.setBehaviorState(BehaviorState.STOP);
+        } catch (RuntimeException | Error stateFailure) {
+            if (failure == null) {
+                failure = stateFailure;
+            } else if (failure != stateFailure) {
+                failure.addSuppressed(stateFailure);
+            }
+        } finally {
+            runningCoreBehaviors.remove(behavior);
+            runningBehaviors.remove(behavior);
+        }
+
+        if (primaryFailure == null && failure != null) {
+            if (failure instanceof RuntimeException runtimeFailure) {
+                throw runtimeFailure;
+            }
+            if (failure instanceof Error errorFailure) {
+                throw errorFailure;
+            }
+            throw new AssertionError("Unexpected checked lifecycle failure", failure);
+        }
+    }
+
+    /**
+     * Sets whether a route refresh is pending. A true request discards the
+     * current path and movement segment before the next search; clearing the
+     * flag also cancels a refresh that has not yet been submitted. Submitted
+     * asynchronous work is rejected only when a later route phase invalidates
+     * its generation.
+     */
+    @Override
+    public void setRouteUpdateRequired(boolean routeUpdateRequired) {
+        this.routeUpdateRequired = routeUpdateRequired;
+        this.routeResetRequested = routeUpdateRequired;
     }
 
     /**
      * Refreshes route searches and prepares movement segments for the
      * controllers. An absent route finder leaves directions untouched; an
-     * absent move target clears directions but keeps the cached route. Existing
-     * route nodes trigger periodic refreshes, with a longer cycle for inactive
-     * entities.
+     * absent move target invalidates cached nodes and clears directions. A new
+     * target reference or changed coordinate snapshot also discards old nodes
+     * before controllers can consume them. Valid route nodes are retained
+     * until a target change, an explicit refresh, or route exhaustion.
      *
      * <p>
-     * A pending refresh or exhausted route submits a search only when {@code
-     * routeFinding} is clear. Completion replaces {@code route} and resets
-     * {@code nodeIndex}, even if the entity or target changed meanwhile. The
-     * tick can continue following existing nodes while that search runs. If
+     * A pending refresh invalidates the old segment and submits work only when
+     * {@code routeFinding} is clear. Exhausted usable paths search immediately,
+     * while empty results increase a bounded retry delay. A successful route
+     * resets that delay. Workers publish only when their captured target
+     * identity, coordinates, and generation still match current memory. If
      * submission throws before the task starts, {@code routeFinding} remains
      * set because the task's cleanup never runs.
      *
@@ -433,35 +627,82 @@ public class BehaviorGroupImpl implements BehaviorGroup {
 
         Vector3dc moveTarget = memoryStorage.get(MemoryTypes.MOVE_TARGET);
         if (moveTarget == null) {
+            if (routeTargetReference != null || routeTargetSnapshot != null) {
+                invalidateRoute(entity);
+                routeTargetReference = null;
+                routeTargetSnapshot = null;
+            }
+            routeUpdateRequired = false;
+            routeResetRequested = false;
+            routeRetryTick = 0;
             entity.setMoveDirectionStart(null);
             entity.setMoveDirectionEnd(null);
             return;
         }
 
-        // Existing nodes can outlive block changes along their path. Refresh them
-        // periodically so controllers do not keep following the same stale search indefinitely.
-        if (hasNextNode()) {
-            routeUpdateTick++;
-            int cycle = entity.isActive() ? ROUTE_UPDATE_CYCLE : ROUTE_UPDATE_CYCLE * INACTIVE_ROUTE_MULTIPLIER;
-            if (routeUpdateTick >= cycle) {
-                routeUpdateTick = 0;
-                routeUpdateRequired = true;
-            }
+        if (routeTargetReference != moveTarget
+                || routeTargetSnapshot == null
+                || routeTargetSnapshot.distanceSquared(moveTarget) > 0.0001) {
+            // Replace cached segments before a new search so an interrupted behavior cannot follow its old route.
+            invalidateRoute(entity);
+            routeTargetReference = moveTarget;
+            routeTargetSnapshot = new Vector3d(moveTarget);
+            routeRetryTick = ROUTE_RETRY_CYCLE;
+            routeUpdateRequired = true;
+            routeResetRequested = false;
+        } else if (routeResetRequested) {
+            invalidateRoute(entity);
+            routeResetRequested = false;
         }
 
-        if ((routeUpdateRequired || !hasNextNode()) && !routeFinding) {
-            routeUpdateRequired = false;
-            routeFinding = true;
-            // Keep following the current route while this search runs. The completion
-            // publishes its result without checking whether moveTarget is still current.
-            Server.getInstance().getVirtualThreadPool().submit(() -> {
-                try {
-                    this.route = routeFinder.search(entity, moveTarget);
-                    this.nodeIndex = 0;
-                } finally {
-                    routeFinding = false;
-                }
-            });
+        if (!routeFinding) {
+            boolean retryAllowed = false;
+            routeRetryTick++;
+            int retryCycle = getRouteRetryCycle(entity.isActive());
+            if (routeRetryTick >= retryCycle) {
+                routeRetryTick = 0;
+                retryAllowed = true;
+            }
+
+            // Exhausted usable paths continue immediately; only repeated empty results wait for retry backoff,
+            // preventing searches against unreachable destinations every tick.
+            boolean routeExhausted = !hasNextNode()
+                    && (!entity.hasMoveDirection() || entity.shouldUpdateMoveDirection());
+            if ((routeUpdateRequired || routeExhausted)
+                    && (routeUpdateRequired || routeRetryFailures == 0 || retryAllowed)) {
+                routeUpdateRequired = false;
+                routeFinding = true;
+                var searchTarget = new Vector3d(moveTarget);
+                routeSearchTarget = searchTarget;
+                long searchGeneration = routeSearchGeneration;
+                Vector3dc targetReference = moveTarget;
+
+                // Capture identity, coordinates, and generation together so completion can reject any replacement.
+                Server.getInstance().getVirtualThreadPool().submit(() -> {
+                    try {
+                        var result = routeFinder.search(entity, searchTarget);
+                        if (!isCurrentRouteSearch(searchGeneration, targetReference, searchTarget)) {
+                            return;
+                        }
+
+                        this.route = result;
+                        this.nodeIndex = 0;
+                        // Back off empty searches; usable routes reset failures so transient obstruction does not delay fresh navigation.
+                        if (result.isEmpty()) {
+                            routeRetryTick = 0;
+                            routeRetryFailures = Math.min(
+                                    routeRetryFailures + 1,
+                                    ROUTE_RETRY_BACKOFF_MAX_LEVEL
+                            );
+                        } else {
+                            routeRetryFailures = 0;
+                        }
+                    } finally {
+                        // Release the single-search slot even when search fails or its result becomes stale.
+                        routeFinding = false;
+                    }
+                });
+            }
         }
 
         // Advance before controllers read the segment, allowing WalkController to
@@ -471,13 +712,15 @@ public class BehaviorGroupImpl implements BehaviorGroup {
             if (end != null) {
                 var loc = entity.getLocation();
                 double dx = end.x() - loc.x();
+                double dy = end.y() - loc.y();
                 double dz = end.z() - loc.z();
-                double horizontalDistSq = dx * dx + dz * dz;
-                // Entity width scales the horizontal arrival tolerance for waypoint advancement.
+                double distSq = dx * dx + dy * dy + dz * dz;
+                // Entity width scales the horizontal arrival tolerance for waypoint advancement;
+                // spatial routes add vertical separation so 3D waypoints can advance independently.
                 var aabb = entity.getAABB();
                 double bbWidth = aabb.maxX() - aabb.minX();
                 double maxDist = bbWidth > 0.75 ? bbWidth / 2.0 : 0.75 - bbWidth / 2.0;
-                if (horizontalDistSq < maxDist * maxDist) {
+                if (distSq < maxDist * maxDist) {
                     entity.setShouldUpdateMoveDirection(true);
                 }
             }
@@ -493,6 +736,60 @@ public class BehaviorGroupImpl implements BehaviorGroup {
                 entity.setShouldUpdateMoveDirection(false);
             }
         }
+    }
+
+    /**
+     * Invalidates cached route nodes and current movement segments before a
+     * changed target or explicit refresh is routed.
+     * The generation and published-search snapshot are updated before route state is cleared, so a worker completing
+     * afterward cannot publish a result for the prior intent. This method does not cancel the underlying task; its
+     * completion guard rejects stale work, and {@code updateRoute} starts the replacement after the old search releases
+     * the single-search slot. Target-change callers must also update the reference and snapshot they intend to retain;
+     * explicit-refresh callers retain the current target decision.
+     */
+    protected void invalidateRoute(EntityIntelligent entity) {
+        // Advance before clearing nodes so worker completion cannot publish after this invalidation.
+        routeSearchGeneration++;
+        routeSearchTarget = null;
+        route = List.of();
+        nodeIndex = 0;
+        routeRetryFailures = 0;
+        entity.setMoveDirectionStart(null);
+        entity.setMoveDirectionEnd(null);
+        entity.setShouldUpdateMoveDirection(false);
+    }
+
+    /**
+     * Returns the next empty-route retry interval for the entity's activity
+     * state and the current consecutive-failure level. The first empty result
+     * retries after the existing twenty active ticks; later empty results
+     * double that delay up to four cycles, while inactive entities retain their
+     * existing activity multiplier. A usable route or changed target resets
+     * the failure level, so failed destinations back off without delaying a
+     * newly selected route.
+     */
+    protected int getRouteRetryCycle(boolean active) {
+        int activityMultiplier = active ? 1 : INACTIVE_ROUTE_MULTIPLIER;
+        int failureMultiplier = 1 << routeRetryFailures;
+        return ROUTE_RETRY_CYCLE * activityMultiplier * failureMultiplier;
+    }
+
+    /**
+     * Returns whether an asynchronous result still belongs to the currently selected route decision.
+     * The worker captures a target reference and a separate coordinate copy before search begins. Reference comparison
+     * distinguishes equal-coordinate destinations selected by different behavior activations, while the coordinate
+     * comparison detects mutation of a retained vector during search. The generation and {@code routeSearchTarget}
+     * identity checks reject work invalidated by clearing or replacing the route; a {@code false} result leaves the
+     * currently published route unchanged and must be checked immediately before publication.
+     */
+    protected boolean isCurrentRouteSearch(long generation, Vector3dc targetReference, Vector3dc searchTarget) {
+        if (generation != routeSearchGeneration || routeSearchTarget != searchTarget) {
+            return false;
+        }
+        var currentTarget = memoryStorage.get(MemoryTypes.MOVE_TARGET);
+        return currentTarget == targetReference
+                && currentTarget != null
+                && currentTarget.distanceSquared(searchTarget) <= 0.0001;
     }
 
     /**

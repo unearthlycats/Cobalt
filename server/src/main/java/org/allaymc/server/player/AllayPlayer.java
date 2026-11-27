@@ -32,6 +32,7 @@ import org.allaymc.api.entity.component.EntityPhysicsComponent;
 import org.allaymc.api.entity.component.EntityPlayerBaseComponent;
 import org.allaymc.api.entity.data.EntityAnimation;
 import org.allaymc.api.entity.effect.EffectInstance;
+import org.allaymc.api.entity.interfaces.EntityLiving;
 import org.allaymc.api.entity.interfaces.EntityPlayer;
 import org.allaymc.api.entity.type.EntityTypes;
 import org.allaymc.api.eventbus.event.server.PlayerAbilitiesUpdateEvent;
@@ -542,13 +543,35 @@ public class AllayPlayer implements Player {
     }
 
     /**
-     * Sends the entity spawn representation and its attached primitive shapes to
-     * this client.
+     * Sends the entity spawn representation, living health attributes, and
+     * attached primitive shapes to this client. Health follows the spawn packet
+     * because the entity packet carries metadata and properties, not attributes.
      */
     @Override
     public void viewEntity(Entity entity) {
         sendPacket(getProtocol().getEncoder().encodeEntitySpawn(entity));
+        if (entity instanceof EntityLiving living) {
+            viewEntityHealth(living);
+        }
         viewPrimitiveShapes(entity.getAttachedPrimitiveShapes());
+    }
+
+    /**
+     * Sends current and maximum health for the supplied entity using its runtime
+     * ID, so the update targets that entity rather than this connection's player.
+     * The attribute range starts at zero and uses current maximum health as its
+     * upper bound.
+     */
+    @Override
+    public void viewEntityHealth(EntityLiving entity) {
+        var maxHealth = entity.getMaxHealth();
+        var defaultMax = EntityLivingComponent.DEFAULT_MAX_HEALTH;
+        var attribute = new AttributeData(
+                "minecraft:health", 0, maxHealth,
+                entity.getHealth(), 0, defaultMax, defaultMax,
+                Collections.emptyList()
+        );
+        sendPacket(getProtocol().getEncoder().encodeAttribute(entity.getRuntimeId(), attribute));
     }
 
     /**

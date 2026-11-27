@@ -35,6 +35,10 @@ public class NearestPlayerSensor implements Sensor {
      * Sensing interval in group ticks.
      */
     protected final int period;
+    /**
+     * Whether candidate players must have an unobstructed eye-to-eye path.
+     */
+    protected final boolean requireLineOfSight;
 
     /**
      * Creates a sensor retaining the supplied radii and sensing interval
@@ -42,9 +46,19 @@ public class NearestPlayerSensor implements Sensor {
      * while the behavior group treats nonpositive periods as due every tick.
      */
     public NearestPlayerSensor(double range, double minRange, int period) {
+        this(range, minRange, period, true);
+    }
+
+    /**
+     * Creates a sensor retaining radii, interval, and line-of-sight policy.
+     * Disabling visibility checks preserves target detection through obstacles
+     * for specialized callers that need the older omniscient behavior.
+     */
+    public NearestPlayerSensor(double range, double minRange, int period, boolean requireLineOfSight) {
         this.range = range;
         this.minRange = minRange;
         this.period = period;
+        this.requireLineOfSight = requireLineOfSight;
     }
 
     /**
@@ -86,6 +100,7 @@ public class NearestPlayerSensor implements Sensor {
 
             double distSq = loc.distanceSquared(playerEntity.getLocation());
             if (distSq < minRangeSq || distSq > rangeSq) continue;
+            if (requireLineOfSight && !EntityPerception.hasLineOfSight(entity, playerEntity)) continue;
 
             if (distSq < nearestDistSq) {
                 nearestDistSq = distSq;

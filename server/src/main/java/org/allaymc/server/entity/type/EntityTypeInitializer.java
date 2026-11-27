@@ -2,6 +2,7 @@ package org.allaymc.server.entity.type;
 
 import lombok.experimental.UtilityClass;
 import org.allaymc.api.block.type.BlockTypes;
+import org.allaymc.api.entity.ai.behavior.BehaviorControl;
 import org.allaymc.api.entity.ai.memory.MemoryTypes;
 import org.allaymc.api.entity.component.EntityBabyComponent;
 import org.allaymc.api.entity.component.EntityLivingComponent;
@@ -49,17 +50,48 @@ import static org.allaymc.server.entity.ai.evaluator.LogicHelper.all;
 import static org.allaymc.server.entity.ai.evaluator.LogicHelper.any;
 
 /**
- * {@code EntityTypeInitializer} defines the built-in entity types and their
- * component configurations. Each initialization method registers its assembled
- * type and assigns the corresponding {@code EntityTypes} reference; component
- * suppliers create per-entity state, while AI configurations delegate behavior
- * selection and route coordination to their behavior groups.
+ * {@code EntityTypeInitializer} defines built-in entity types and their component
+ * configurations. Each initialization method registers its assembled type and
+ * assigns the corresponding {@code EntityTypes} reference; component suppliers
+ * create per-entity state, while AI configurations delegate behavior selection
+ * and route coordination to their behavior groups.
+ *
+ * <p>
+ * The four farm-animal
+ * registrations share validated wandering, recent-damage escape, and scheduled
+ * ambient head-look behavior, with distinct first-activation and recurring
+ * profiles for each species. Zombie-family registrations use bounded walking
+ * acceleration and matching body turns, while their behavior groups retain
+ * usable paths until target changes or navigation stops progressing.
  *
  * @author daoge_cmd
  */
 @SuppressWarnings("unused")
 @UtilityClass
 public final class EntityTypeInitializer {
+    /**
+     * {@code ZOMBIE_SHELTER_EVALUATION_PERIOD} checks burning zombies before
+     * their short sunlight fire duration can expire.
+     */
+    private static final int ZOMBIE_SHELTER_EVALUATION_PERIOD = 5;
+
+    /**
+     * {@code ZOMBIE_WALK_ACCELERATION} ramps pursuit speed over several control
+     * calls instead of applying full walking velocity immediately.
+     */
+    private static final double ZOMBIE_WALK_ACCELERATION = 0.025;
+
+    /**
+     * {@code ZOMBIE_BODY_YAW_STEP_DEGREES} keeps body rotation aligned with the
+     * bounded horizontal turns used by the zombie walking controller.
+     */
+    private static final int ZOMBIE_BODY_YAW_STEP_DEGREES = 24;
+
+    /**
+     * Bounds passive-animal route turns so validated nearby destinations do not produce abrupt body rotation.
+     */
+    private static final int PASSIVE_ANIMAL_BODY_YAW_STEP_DEGREES = 24;
+
     /**
      * Registers falling blocks with airborne initial physics and reduced
      * gravity and publishes their built-in type reference. Each builder
@@ -283,49 +315,150 @@ public final class EntityTypeInitializer {
      * assignments in place.
      */
     public static void initZombie() {
-        EntityTypes.ZOMBIE = AllayEntityType
-                .builder(EntityZombieImpl.class)
-                .vanillaEntity(EntityId.ZOMBIE)
+        var builder = AllayEntityType.builder(EntityZombieImpl.class).vanillaEntity(EntityId.ZOMBIE);
+        configureZombieFamily(builder, true);
+        EntityTypes.ZOMBIE = builder.build();
+    }
+
+    /**
+     * Registers Husk with zombie-family pursuit while disabling sunlight
+     * ignition, then publishes its built-in type reference. The shared
+     * component set supplies equipment-aware undead handling and per-entity AI.
+     */
+    public static void initHusk() {
+        var builder = AllayEntityType.builder(EntityHuskImpl.class).vanillaEntity(EntityId.HUSK);
+        configureZombieFamily(builder, false);
+        EntityTypes.HUSK = builder.build();
+    }
+
+    /**
+     * Registers legacy zombie villagers with zombie-family pursuit and
+     * sunlight ignition, then publishes their built-in type reference. Their
+     * cure interaction remains separate from this AI registration.
+     */
+    public static void initZombieVillager() {
+        var builder = AllayEntityType.builder(EntityZombieVillagerImpl.class).vanillaEntity(EntityId.ZOMBIE_VILLAGER);
+        configureZombieFamily(builder, true);
+        EntityTypes.ZOMBIE_VILLAGER = builder.build();
+    }
+
+    /**
+     * Registers current zombie villagers with zombie-family pursuit and
+     * sunlight ignition, then publishes their built-in type reference. Their
+     * cure interaction remains separate from this AI registration.
+     */
+    public static void initZombieVillagerV2() {
+        var builder = AllayEntityType.builder(EntityZombieVillagerV2Impl.class).vanillaEntity(EntityId.ZOMBIE_VILLAGER_V2);
+        configureZombieFamily(builder, true);
+        EntityTypes.ZOMBIE_VILLAGER_V2 = builder.build();
+    }
+
+    /**
+     * Adds components and AI shared by melee-focused zombie-family entities.
+     * The caller chooses whether the undead component permits sunlight
+     * ignition; only those types receive shelter-seeking behavior, and their
+     * equipment containers let the undead tick check helmet protection. The
+     * living component routes accepted attacker identities into
+     * {@code MemoryTypes.ATTACK_TARGET}, and its baby dependency supplies the
+     * existing experience rule. Each provider creates fresh component state
+     * and a fresh behavior group, so entities do not share mutable memories,
+     * executors, routes, or controller state. The group retains independent
+     * retaliation, player-pursuit, roaming, route-finding, and controller rules.
+     */
+    private static void configureZombieFamily(AllayEntityType.Builder builder, boolean sunlightIgnition) {
+        builder
                 .addComponent(EntityHumanLikeBaseComponentImpl::new, EntityHumanLikeBaseComponentImpl.class)
                 .addComponent(EntityHumanLikeContainerHolderComponentImpl::new, EntityHumanLikeContainerHolderComponentImpl.class)
                 .addComponent(EntityBabyComponentImpl::new, EntityBabyComponentImpl.class)
-                .addComponent(EntityUndeadComponentImpl::new, EntityUndeadComponentImpl.class)
+                .addComponent(() -> new EntityUndeadComponentImpl() {
+                    @Override
+                    public boolean ignitedBySunlight() {
+                        return sunlightIgnition;
+                    }
+                }, EntityUndeadComponentImpl.class)
                 .addComponent(EntityZombieLivingComponentImpl::new, EntityZombieLivingComponentImpl.class)
                 .addComponent(EntityHumanPhysicsComponentImpl::new, EntityHumanPhysicsComponentImpl.class)
                 .addComponent(EntityHeadYawComponentImpl::new, EntityHeadYawComponentImpl.class)
                 .addComponent(EntityParallelTickComponentImpl::new, EntityParallelTickComponentImpl.class)
-                .addComponent(() -> {
-                    var behaviorGroup = BehaviorGroupImpl.builder()
-                            .sensor(new NearestPlayerSensor(40, 0, 20))
-                            .behavior(BehaviorImpl.builder()
-                                    .executor(new MeleeAttackExecutor(MemoryTypes.ATTACK_TARGET, 0.1f, 40, true, 30, Math.sqrt(2.5), true))
-                                    .evaluator(all(
-                                            new MemoryCheckNotEmptyEvaluator(MemoryTypes.ATTACK_TARGET),
-                                            entity -> isValidZombieTarget(entity, entity.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET))
-                                    ))
-                                    .priority(3)
-                                    .build())
-                            .behavior(BehaviorImpl.builder()
-                                    .executor(new MeleeAttackExecutor(MemoryTypes.NEAREST_PLAYER, 0.1f, 40, false,30, Math.sqrt(2.5), true))
-                                    .evaluator(all(
-                                            new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_PLAYER),
-                                            entity -> isValidZombieTarget(entity, entity.getMemoryStorage().get(MemoryTypes.NEAREST_PLAYER))
-                                    ))
-                                    .priority(2)
-                                    .build())
-                            .behavior(BehaviorImpl.builder()
-                                    .executor(new FlatRandomRoamExecutor(0.1f, 12, 100, false, -1, true, 10))
-                                    .evaluator(entity -> true)
-                                    .priority(1)
-                                    .build())
-                            .controller(new WalkController())
-                            .controller(new FluctuateController())
-                            .controller(new LookController(true, true))
-                            .routeFinder(new FlatAStarRouteFinder(new WalkingPosEvaluator()))
-                            .build();
+                .addComponent(() -> new EntityAIComponentImpl(createZombieFamilyBehaviorGroup(sunlightIgnition)), EntityAIComponentImpl.class);
+    }
 
-                    return new EntityAIComponentImpl(behaviorGroup);
-                }, EntityAIComponentImpl.class)
+    /**
+     * Creates a fresh behavior group for melee zombie-family entities.
+     * Retaliation targets outrank sensed players, while sunlight-enabled types
+     * prioritize safe shelter above combat and roaming. Invalid or
+     * non-survival player targets are rejected before the combat executor
+     * starts. Each entity receives independent executors, memory, route state,
+     * and controllers. The player sensor refreshes its forty-block observation
+     * every twenty group ticks, while accepted damage can supply a separate
+     * retaliation target between scans. Shelter candidates require safe
+     * standing space and protection under the undead sunlight rule; the
+     * behavior group then routes asynchronously and preserves the selected
+     * destination until it becomes invalid or progress stalls. Combat
+     * executors release route and look memories when targets become invalid or
+     * exceed tracking range, allowing lower-priority roaming to resume without
+     * retaining a stale chase destination. The walking controller ramps
+     * horizontal speed and limits turning to the same bound used by body yaw,
+     * so pursuit direction and visible rotation change together. An independent
+     * core look executor follows the cached player's live position or schedules
+     * sparse idle glances without changing route memory; combat and shelter
+     * behaviors retain look ownership when they run later in the AI tick.
+     */
+    private static BehaviorGroupImpl createZombieFamilyBehaviorGroup(boolean sunlightIgnition) {
+        var builder = BehaviorGroupImpl.builder()
+                .sensor(new NearestPlayerSensor(40, 0, 20))
+                .coreBehavior(BehaviorImpl.builder()
+                        .executor(new ZombieIdleLookExecutor())
+                        .evaluator(entity -> true)
+                        .controls(BehaviorControl.LOOK)
+                        .build());
+        if (sunlightIgnition) {
+            var shelterExecutor = new ZombieShelterSeekingExecutor();
+            builder.behavior(BehaviorImpl.builder()
+                    .executor(shelterExecutor)
+                    .evaluator(shelterExecutor::shouldStart)
+                    .priority(4)
+                    .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
+                    .period(ZOMBIE_SHELTER_EVALUATION_PERIOD)
+                    .build());
+        }
+        return builder
+                .behavior(BehaviorImpl.builder()
+                        .executor(new MeleeAttackExecutor(
+                                MemoryTypes.ATTACK_TARGET, 0.1f, 40, true, 30, Math.sqrt(2.5), true
+                        ))
+                        .evaluator(all(
+                                new MemoryCheckNotEmptyEvaluator(MemoryTypes.ATTACK_TARGET),
+                                entity -> isValidZombieFamilyTarget(
+                                        entity, entity.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET)
+                                )
+                        ))
+                        .priority(3)
+                        .controls(BehaviorControl.MOVE, BehaviorControl.LOOK, BehaviorControl.TARGET)
+                        .build())
+                .behavior(BehaviorImpl.builder()
+                        .executor(new MeleeAttackExecutor(
+                                MemoryTypes.NEAREST_PLAYER, 0.1f, 40, false, 30, Math.sqrt(2.5), true
+                        ))
+                        .evaluator(all(
+                                new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_PLAYER),
+                                entity -> isValidZombieFamilyTarget(
+                                        entity, entity.getMemoryStorage().get(MemoryTypes.NEAREST_PLAYER)
+                                )
+                        ))
+                        .priority(2)
+                        .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
+                        .build())
+                .behavior(BehaviorImpl.builder()
+                        .executor(new FlatRandomRoamExecutor(0.1f, 12, 100, false, -1, true, 10))
+                        .evaluator(entity -> true)
+                        .priority(1)
+                        .controls(BehaviorControl.MOVE)
+                        .build())
+                .controller(new WalkController(ZOMBIE_WALK_ACCELERATION, ZOMBIE_BODY_YAW_STEP_DEGREES))
+                .controller(new FluctuateController())
+                .controller(new LookController(true, true, ZOMBIE_BODY_YAW_STEP_DEGREES))
+                .routeFinder(new FlatAStarRouteFinder(new WalkingPosEvaluator()))
                 .build();
     }
 
@@ -751,8 +884,8 @@ public final class EntityTypeInitializer {
     }
 
     /**
-     * Registers pigs with climate appearance, breeding foods, and animal AI
-     * and publishes their built-in type reference. Each builder registers its
+     * Registers pigs with climate appearance, breeding foods, ambient head looks, profile-based wandering, and damage
+     * escape, then publishes their built-in type reference. Each builder registers its
      * type before assigning that type's global reference; a later failure
      * leaves preceding registrations and assignments in place.
      */
@@ -778,10 +911,11 @@ public final class EntityTypeInitializer {
                 .addComponent(EntityParallelTickComponentImpl::new, EntityParallelTickComponentImpl.class)
                 .addComponent(() -> {
                     var behaviorGroup = BehaviorGroupImpl.builder()
-                            .sensor(new NearestFeedingPlayerSensor(8))
+                            .sensor(new NearestFeedingPlayerSensor(8, 5))
                             .sensor(new NearestPlayerSensor(8, 0, 20))
                             .coreBehavior(BehaviorImpl.builder()
                                     .executor(new InLoveExecutor(400))
+                                    .controls()
                                     .evaluator(all(
                                             entity -> !entity.getMemoryStorage().get(MemoryTypes.IS_IN_LOVE),
                                             entity -> {
@@ -795,19 +929,22 @@ public final class EntityTypeInitializer {
                                     .priority(1)
                                     .build())
                             .behavior(BehaviorImpl.builder()
-                                    .executor(new FlatRandomRoamExecutor(0.2875f, 12, 40, true, 100, true, 10))
+                                    .executor(PassiveAnimalMovementExecutor.panic(PassiveAnimalMovementExecutor.Profile.PIG))
                                     .evaluator(new PassByTimeEvaluator(EntityIntelligent::getLastDamageTime, 0, 100))
                                     .priority(6)
+                                    .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new EntityBreedingExecutor(100, 0.23f))
                                     .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.IS_IN_LOVE))
                                     .priority(5)
+                                    .controls(BehaviorControl.MOVE)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new FollowEntityExecutor(MemoryTypes.NEAREST_FEEDING_PLAYER, 0.253f, 64, 2.25))
                                     .evaluator(new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_FEEDING_PLAYER))
                                     .priority(4)
+                                    .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new LookAtEntityExecutor(MemoryTypes.NEAREST_PLAYER, 100))
@@ -815,16 +952,24 @@ public final class EntityTypeInitializer {
                                             new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_PLAYER),
                                             new ProbabilityEvaluator(2, 5)
                                     ))
-                                    .priority(2)
+                                    .priority(1)
                                     .period(100)
+                                    .controls(BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
-                                    .executor(new FlatRandomRoamExecutor(0.1f, 12, 100, false, -1, true, 10))
+                                    .executor(new PassiveAnimalIdleLookExecutor(PassiveAnimalIdleLookExecutor.Profile.PIG))
                                     .evaluator(entity -> true)
                                     .priority(1)
+                                    .controls(BehaviorControl.LOOK)
+                                    .build())
+                            .behavior(BehaviorImpl.builder()
+                                    .executor(PassiveAnimalMovementExecutor.wandering(PassiveAnimalMovementExecutor.Profile.PIG))
+                                    .evaluator(entity -> true)
+                                    .priority(1)
+                                    .controls(BehaviorControl.MOVE)
                                     .build())
                             .controller(new WalkController())
-                            .controller(new LookController(true, true))
+                            .controller(new LookController(true, true, PASSIVE_ANIMAL_BODY_YAW_STEP_DEGREES))
                             .controller(new FluctuateController())
                             .routeFinder(new FlatAStarRouteFinder(new WalkingPosEvaluator()))
                             .build();
@@ -835,8 +980,8 @@ public final class EntityTypeInitializer {
     }
 
     /**
-     * Registers cows with climate appearance, wheat breeding, and animal AI
-     * and publishes their built-in type reference. Each builder registers its
+     * Registers cows with climate appearance, wheat breeding, ambient head looks, profile-based wandering, and damage
+     * escape, then publishes their built-in type reference. Each builder registers its
      * type before assigning that type's global reference; a later failure
      * leaves preceding registrations and assignments in place.
      */
@@ -858,10 +1003,11 @@ public final class EntityTypeInitializer {
                 .addComponent(EntityParallelTickComponentImpl::new, EntityParallelTickComponentImpl.class)
                 .addComponent(() -> {
                     var behaviorGroup = BehaviorGroupImpl.builder()
-                            .sensor(new NearestFeedingPlayerSensor(8))
+                            .sensor(new NearestFeedingPlayerSensor(8, 5))
                             .sensor(new NearestPlayerSensor(8, 0, 20))
                             .coreBehavior(BehaviorImpl.builder()
                                     .executor(new InLoveExecutor(400))
+                                    .controls()
                                     .evaluator(all(
                                             entity -> !entity.getMemoryStorage().get(MemoryTypes.IS_IN_LOVE),
                                             entity -> {
@@ -875,19 +1021,22 @@ public final class EntityTypeInitializer {
                                     .priority(1)
                                     .build())
                             .behavior(BehaviorImpl.builder()
-                                    .executor(new FlatRandomRoamExecutor(0.2875f, 12, 40, true, 100, true, 10))
+                                    .executor(PassiveAnimalMovementExecutor.panic(PassiveAnimalMovementExecutor.Profile.COW))
                                     .evaluator(new PassByTimeEvaluator(EntityIntelligent::getLastDamageTime, 0, 100))
                                     .priority(6)
+                                    .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new EntityBreedingExecutor(100, 0.23f))
                                     .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.IS_IN_LOVE))
                                     .priority(5)
+                                    .controls(BehaviorControl.MOVE)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new FollowEntityExecutor(MemoryTypes.NEAREST_FEEDING_PLAYER, 0.253f, 64, 2.25))
                                     .evaluator(new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_FEEDING_PLAYER))
                                     .priority(4)
+                                    .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new LookAtEntityExecutor(MemoryTypes.NEAREST_PLAYER, 100))
@@ -895,16 +1044,24 @@ public final class EntityTypeInitializer {
                                             new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_PLAYER),
                                             new ProbabilityEvaluator(2, 5)
                                     ))
-                                    .priority(2)
+                                    .priority(1)
                                     .period(100)
+                                    .controls(BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
-                                    .executor(new FlatRandomRoamExecutor(0.1f, 12, 100, false, -1, true, 10))
+                                    .executor(new PassiveAnimalIdleLookExecutor(PassiveAnimalIdleLookExecutor.Profile.COW))
                                     .evaluator(entity -> true)
                                     .priority(1)
+                                    .controls(BehaviorControl.LOOK)
+                                    .build())
+                            .behavior(BehaviorImpl.builder()
+                                    .executor(PassiveAnimalMovementExecutor.wandering(PassiveAnimalMovementExecutor.Profile.COW))
+                                    .evaluator(entity -> true)
+                                    .priority(1)
+                                    .controls(BehaviorControl.MOVE)
                                     .build())
                             .controller(new WalkController())
-                            .controller(new LookController(true, true))
+                            .controller(new LookController(true, true, PASSIVE_ANIMAL_BODY_YAW_STEP_DEGREES))
                             .controller(new FluctuateController())
                             .routeFinder(new FlatAStarRouteFinder(new WalkingPosEvaluator()))
                             .build();
@@ -915,8 +1072,8 @@ public final class EntityTypeInitializer {
     }
 
     /**
-     * Registers chickens with climate appearance, seed breeding, and
-     * egg-laying AI and publishes their built-in type reference. Each builder
+     * Registers chickens with climate appearance, seed breeding, egg-laying, ambient head looks, profile-based
+     * wandering, and damage escape, then publishes their built-in type reference. Each builder
      * registers its type before assigning that type's global reference; a
      * later failure leaves preceding registrations and assignments in place.
      */
@@ -954,10 +1111,11 @@ public final class EntityTypeInitializer {
                 .addComponent(EntityParallelTickComponentImpl::new, EntityParallelTickComponentImpl.class)
                 .addComponent(() -> {
                     var behaviorGroup = BehaviorGroupImpl.builder()
-                            .sensor(new NearestFeedingPlayerSensor(8))
+                            .sensor(new NearestFeedingPlayerSensor(8, 5))
                             .sensor(new NearestPlayerSensor(8, 0, 20))
                             .coreBehavior(BehaviorImpl.builder()
                                     .executor(new InLoveExecutor(400))
+                                    .controls()
                                     .evaluator(all(
                                             entity -> !entity.getMemoryStorage().get(MemoryTypes.IS_IN_LOVE),
                                             entity -> {
@@ -991,21 +1149,25 @@ public final class EntityTypeInitializer {
                                     ))
                                     .priority(1)
                                     .period(20)
+                                    .controls()
                                     .build())
                             .behavior(BehaviorImpl.builder()
-                                    .executor(new FlatRandomRoamExecutor(0.2875f, 12, 40, true, 100, true, 10))
+                                    .executor(PassiveAnimalMovementExecutor.panic(PassiveAnimalMovementExecutor.Profile.CHICKEN))
                                     .evaluator(new PassByTimeEvaluator(EntityIntelligent::getLastDamageTime, 0, 100))
                                     .priority(6)
+                                    .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new EntityBreedingExecutor(100, 0.15f))
                                     .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.IS_IN_LOVE))
                                     .priority(5)
+                                    .controls(BehaviorControl.MOVE)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new FollowEntityExecutor(MemoryTypes.NEAREST_FEEDING_PLAYER, 0.253f, 64, 2.25))
                                     .evaluator(new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_FEEDING_PLAYER))
                                     .priority(4)
+                                    .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new LookAtEntityExecutor(MemoryTypes.NEAREST_PLAYER, 100))
@@ -1013,16 +1175,24 @@ public final class EntityTypeInitializer {
                                             new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_PLAYER),
                                             new ProbabilityEvaluator(2, 5)
                                     ))
-                                    .priority(2)
+                                    .priority(1)
                                     .period(100)
+                                    .controls(BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
-                                    .executor(new FlatRandomRoamExecutor(0.11f, 12, 100, false, -1, true, 10))
+                                    .executor(new PassiveAnimalIdleLookExecutor(PassiveAnimalIdleLookExecutor.Profile.CHICKEN))
                                     .evaluator(entity -> true)
                                     .priority(1)
+                                    .controls(BehaviorControl.LOOK)
+                                    .build())
+                            .behavior(BehaviorImpl.builder()
+                                    .executor(PassiveAnimalMovementExecutor.wandering(PassiveAnimalMovementExecutor.Profile.CHICKEN))
+                                    .evaluator(entity -> true)
+                                    .priority(1)
+                                    .controls(BehaviorControl.MOVE)
                                     .build())
                             .controller(new WalkController())
-                            .controller(new LookController(true, true))
+                            .controller(new LookController(true, true, PASSIVE_ANIMAL_BODY_YAW_STEP_DEGREES))
                             .controller(new FluctuateController())
                             .routeFinder(new FlatAStarRouteFinder(new WalkingPosEvaluator()))
                             .build();
@@ -1084,8 +1254,8 @@ public final class EntityTypeInitializer {
     }
 
     /**
-     * Registers sheep with dye colors, grazing, breeding, and animal AI and
-     * publishes their built-in type reference. Each builder registers its type
+     * Registers sheep with dye colors, grazing, breeding, ambient head looks, profile-based wandering, and damage
+     * escape, then publishes their built-in type reference. Each builder registers its type
      * before assigning that type's global reference; a later failure leaves
      * preceding registrations and assignments in place.
      */
@@ -1118,10 +1288,11 @@ public final class EntityTypeInitializer {
                 }), EntityDyeableComponentImpl.class)
                 .addComponent(() -> {
                     var behaviorGroup = BehaviorGroupImpl.builder()
-                            .sensor(new NearestFeedingPlayerSensor(8))
+                            .sensor(new NearestFeedingPlayerSensor(8, 5))
                             .sensor(new NearestPlayerSensor(8, 0, 20))
                             .coreBehavior(BehaviorImpl.builder()
                                     .executor(new InLoveExecutor(400))
+                                    .controls()
                                     .evaluator(all(
                                             entity -> !entity.getMemoryStorage().get(MemoryTypes.IS_IN_LOVE),
                                             entity -> {
@@ -1135,19 +1306,22 @@ public final class EntityTypeInitializer {
                                     .priority(1)
                                     .build())
                             .behavior(BehaviorImpl.builder()
-                                    .executor(new FlatRandomRoamExecutor(0.2875f, 12, 40, true, 100, true, 10))
+                                    .executor(PassiveAnimalMovementExecutor.panic(PassiveAnimalMovementExecutor.Profile.SHEEP))
                                     .evaluator(new PassByTimeEvaluator(EntityIntelligent::getLastDamageTime, 0, 100))
                                     .priority(6)
+                                    .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new EntityBreedingExecutor(100, 0.23f))
                                     .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.IS_IN_LOVE))
                                     .priority(5)
+                                    .controls(BehaviorControl.MOVE)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new FollowEntityExecutor(MemoryTypes.NEAREST_FEEDING_PLAYER, 0.253f, 64, 2.25))
                                     .evaluator(new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_FEEDING_PLAYER))
                                     .priority(4)
+                                    .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new SheepEatGrassExecutor())
@@ -1169,6 +1343,7 @@ public final class EntityTypeInitializer {
                                     ))
                                     .priority(3)
                                     .period(100)
+                                    .controls(BehaviorControl.MOVE)
                                     .build())
                             .behavior(BehaviorImpl.builder()
                                     .executor(new LookAtEntityExecutor(MemoryTypes.NEAREST_PLAYER, 100))
@@ -1176,16 +1351,24 @@ public final class EntityTypeInitializer {
                                             new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_PLAYER),
                                             new ProbabilityEvaluator(2, 5)
                                     ))
-                                    .priority(2)
+                                    .priority(1)
                                     .period(100)
+                                    .controls(BehaviorControl.LOOK)
                                     .build())
                             .behavior(BehaviorImpl.builder()
-                                    .executor(new FlatRandomRoamExecutor(0.1f, 12, 100, false, -1, true, 10))
+                                    .executor(new PassiveAnimalIdleLookExecutor(PassiveAnimalIdleLookExecutor.Profile.SHEEP))
                                     .evaluator(entity -> true)
                                     .priority(1)
+                                    .controls(BehaviorControl.LOOK)
+                                    .build())
+                            .behavior(BehaviorImpl.builder()
+                                    .executor(PassiveAnimalMovementExecutor.wandering(PassiveAnimalMovementExecutor.Profile.SHEEP))
+                                    .evaluator(entity -> true)
+                                    .priority(1)
+                                    .controls(BehaviorControl.MOVE)
                                     .build())
                             .controller(new WalkController())
-                            .controller(new LookController(true, true))
+                            .controller(new LookController(true, true, PASSIVE_ANIMAL_BODY_YAW_STEP_DEGREES))
                             .controller(new FluctuateController())
                             .routeFinder(new FlatAStarRouteFinder(new WalkingPosEvaluator()))
                             .build();
@@ -1201,7 +1384,7 @@ public final class EntityTypeInitializer {
      * require survival or adventure mode; creative and spectator players are
      * excluded from zombie target selection.
      */
-    private static boolean isValidZombieTarget(EntityIntelligent entity, long targetId) {
+    private static boolean isValidZombieFamilyTarget(EntityIntelligent entity, long targetId) {
         var target = entity.getDimension().getEntityManager().getEntity(targetId);
         if (!(target instanceof EntityLivingComponent) || target == entity || !target.isAlive()) {
             return false;

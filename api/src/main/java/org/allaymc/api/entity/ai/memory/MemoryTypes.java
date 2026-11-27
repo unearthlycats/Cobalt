@@ -111,6 +111,66 @@ public final class MemoryTypes {
             new MemoryType<>(new Identifier("minecraft:attack_target"));
 
     /**
+     * Creeper fuse progress in entity ticks; default {@code 0}.
+     */
+    public static final MemoryType<Integer> CREEPER_FUSE_TICKS =
+            new MemoryType<>(new Identifier("minecraft:creeper_fuse_ticks"), () -> 0);
+
+    /**
+     * Creeper ignition state used by server-side metadata encoding; default {@code false}.
+     */
+    public static final MemoryType<Boolean> CREEPER_IGNITED =
+            new MemoryType<>(new Identifier("minecraft:creeper_ignited"), () -> false);
+
+    /**
+     * Guardian laser charge progress in behavior ticks; default {@code 0}.
+     */
+    public static final MemoryType<Integer> GUARDIAN_ATTACK_TICKS =
+            new MemoryType<>(new Identifier("minecraft:guardian_attack_ticks"), () -> 0);
+
+    /**
+     * Guardian laser cooldown progress in behavior ticks; default {@code 0}.
+     */
+    public static final MemoryType<Integer> GUARDIAN_ATTACK_COOLDOWN =
+            new MemoryType<>(new Identifier("minecraft:guardian_attack_cooldown"), () -> 0);
+
+    /**
+     * Whether a Bat is currently resting beneath a solid ceiling.
+     */
+    public static final MemoryType<Boolean> BAT_RESTING =
+            new MemoryType<>(new Identifier("minecraft:bat_resting"), () -> false);
+
+    /**
+     * Earliest entity tick when a Goat may select another ram target; default {@code 0L}.
+     */
+    public static final MemoryType<Long> GOAT_RAM_COOLDOWN_UNTIL =
+            new MemoryType<>(new Identifier("minecraft:goat_ram_cooldown_until"), () -> 0L);
+
+    /**
+     * Whether a Goat is actively charging a ram attack; default {@code false}.
+     */
+    public static final MemoryType<Boolean> GOAT_RAM_ATTACKING =
+            new MemoryType<>(new Identifier("minecraft:goat_ram_attacking"), () -> false);
+
+    /**
+     * Whether a Fox is stalking selected prey before a pounce; default {@code false}.
+     */
+    public static final MemoryType<Boolean> FOX_STALKING =
+            new MemoryType<>(new Identifier("minecraft:fox_stalking"), () -> false);
+
+    /**
+     * Runtime ID of an online tameable-animal owner; default {@code null}.
+     */
+    public static final MemoryType<Long> OWNER_TARGET =
+            new MemoryType<>(new Identifier("minecraft:owner_target"));
+
+    /**
+     * Runtime ID of the nearest entity causing a species-specific escape; default {@code null}.
+     */
+    public static final MemoryType<Long> FEAR_TARGET =
+            new MemoryType<>(new Identifier("minecraft:fear_target"));
+
+    /**
      * Selected breeding spouse runtime ID; default {@code null}.
      */
     public static final MemoryType<Long> ENTITY_SPOUSE =

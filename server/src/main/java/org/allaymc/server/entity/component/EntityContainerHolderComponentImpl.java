@@ -12,9 +12,16 @@ import org.allaymc.server.entity.component.event.CEntityGetDropEvent;
 
 /**
  * {@code EntityContainerHolderComponentImpl} exposes entity inventories and
- * contributes their contents to internal drop collection. Drop handling
- * removes container viewers first, then transfers non-air item references and
- * clears slots when the entity-drop game rule permits inventory drops.
+ * contributes their contents to internal drop collection. Its injected owner
+ * belongs to each holder instance, so game-rule checks use the world of the
+ * entity whose inventory is being processed.
+ *
+ * <p>
+ * Drop handling removes container viewers before transferring non-air item
+ * references, and it clears slots only when the entity-drop game rule permits
+ * inventory drops. This ordering keeps viewer cleanup independent from the
+ * rule-controlled transfer while avoiding one entity's world context leaking
+ * into another holder.
  *
  * @author daoge_cmd
  */
@@ -22,12 +29,11 @@ public class EntityContainerHolderComponentImpl extends BaseContainerHolder impl
 
 
     /**
-     * {@code thisEntity} is the injected entity used for game-rule lookup.
-     * This field is static, so later component injection replaces the
-     * reference shared by all instances.
+     * Injected owning entity used to read its world's entity-drop game rule.
+     * Each holder instance receives its own reference during blueprint wiring.
      */
     @ComponentObject
-    protected static Entity thisEntity;
+    protected Entity thisEntity;
 
     /**
      * Creates an inventory holder and registers the supplied container
@@ -65,9 +71,9 @@ public class EntityContainerHolderComponentImpl extends BaseContainerHolder impl
     }
 
     /**
-     * Returns the entity-drop game rule from the world reached through
-     * {@code thisEntity}. Because that injected reference is static, it may
-     * belong to a different holder instance after later entity construction.
+     * Returns the entity-drop game rule from the injected owner's world.
+     * Blueprint initialization assigns this holder's owner before event
+     * handlers can process or discard its containers.
      */
     protected boolean canDropItemInContainers() {
         return thisEntity.getWorld().getWorldData().getGameRuleValue(GameRule.DO_ENTITY_DROPS);

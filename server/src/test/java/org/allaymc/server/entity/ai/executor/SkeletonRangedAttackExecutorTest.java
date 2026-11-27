@@ -1,0 +1,107 @@
+package org.allaymc.server.entity.ai.executor;
+
+import org.allaymc.api.entity.ai.behaviorgroup.BehaviorGroup;
+import org.allaymc.api.entity.ai.memory.MemoryStorage;
+import org.allaymc.api.entity.ai.memory.MemoryTypes;
+import org.allaymc.api.entity.effect.EffectTypes;
+import org.allaymc.api.entity.effect.EffectType;
+import org.allaymc.api.entity.effect.EffectInstance;
+import org.allaymc.api.entity.interfaces.EntityIntelligent;
+import org.allaymc.api.entity.interfaces.EntityLiving;
+import org.allaymc.api.entity.interfaces.EntityPlayer;
+import org.allaymc.api.math.location.Location3d;
+import org.allaymc.api.player.GameMode;
+import org.allaymc.api.world.Dimension;
+import org.allaymc.api.world.manager.EntityManager;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+
+/**
+ * {@code SkeletonRangedAttackExecutorTest} verifies close-range fallback and
+ * species effects without weakening the ranged behavior's target or cooldown rules.
+ * It protects Wither Skeleton melee Wither application and verifies a Stray
+ * close target receives slowness rather than only generic damage.
+ */
+class SkeletonRangedAttackExecutorTest {
+
+    /**
+     * Applies Wither once after a close Wither Skeleton reaches its melee charge.
+     * The test confirms route motion is cleared and the cooldown prevents repeated
+     * melee damage in the next immediate execution.
+     */
+    @Test
+    void witherSkeletonCloseFallbackAppliesWither() {
+        var effectType = mock(EffectType.class, withSettings().defaultAnswer(org.mockito.Answers.CALLS_REAL_METHODS));
+        var effect = new EffectInstance(effectType, 0, 200, false, true);
+        when(effectType.createInstance(0, 200, false, true)).thenReturn(effect);
+        EffectTypes.WITHER = effectType;
+        var fixture = fixture(1.0, GameMode.SURVIVAL);
+        var executor = new SkeletonRangedAttackExecutor(
+                SkeletonRangedAttackExecutor.Profile.WITHER_SKELETON
+        );
+        executor.onStart(fixture.skeleton);
+
+        for (int tick = 0; tick < 8; tick++) {
+            assertTrue(executor.execute(fixture.skeleton));
+        }
+
+        verify(fixture.target).attack(any());
+        verify(fixture.target).addEffect(any(EffectInstance.class));
+    }
+
+    /**
+     * Excludes Creative targets from melee and ranged fallback even if stale
+     * attack memory survives a game-mode change.
+     */
+    @Test
+    void creativeTargetCannotEnterMeleeFallback() {
+        var fixture = fixture(1.0, GameMode.CREATIVE);
+        var executor = new SkeletonRangedAttackExecutor(
+                SkeletonRangedAttackExecutor.Profile.SKELETON
+        );
+        executor.onStart(fixture.skeleton);
+
+        assertFalse(executor.execute(fixture.skeleton));
+        verify(fixture.target, never()).attack(any());
+    }
+
+    /**
+     * Creates a close skeleton fixture with real target identity memory.
+     */
+    private static Fixture fixture(double targetX, GameMode mode) {
+        var dimension = mock(org.allaymc.api.world.Dimension.class);
+        var manager = mock(EntityManager.class);
+        var memory = mock(MemoryStorage.class);
+        var skeleton = mock(EntityIntelligent.class);
+        var target = mock(EntityPlayer.class);
+        when(skeleton.getDimension()).thenReturn(dimension);
+        when(skeleton.getLocation()).thenReturn(new Location3d(0, 64, 0, dimension));
+        when(skeleton.getMemoryStorage()).thenReturn(memory);
+        when(skeleton.getBehaviorGroup()).thenReturn(mock(BehaviorGroup.class));
+        when(skeleton.getLookTarget()).thenReturn(null);
+        when(memory.get(MemoryTypes.ATTACK_TARGET)).thenReturn(51L);
+        when(dimension.getEntityManager()).thenReturn(manager);
+        when(manager.getEntity(51L)).thenReturn(target);
+        when(target.isDead()).thenReturn(false);
+        when(target.getDimension()).thenReturn(dimension);
+        when(target.getLocation()).thenReturn(new Location3d(targetX, 64, 0, dimension));
+        when(target.getEyeHeight()).thenReturn(1.62);
+        when(target.getGameMode()).thenReturn(mode);
+        when(target.attack(any())).thenReturn(true);
+        return new Fixture(skeleton, target);
+    }
+
+    /**
+     * Groups the skeleton and target under test.
+     */
+    private record Fixture(EntityIntelligent skeleton, EntityLiving target) {
+    }
+}

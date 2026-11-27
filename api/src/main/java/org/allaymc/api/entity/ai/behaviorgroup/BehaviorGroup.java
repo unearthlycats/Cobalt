@@ -1,18 +1,32 @@
 package org.allaymc.api.entity.ai.behaviorgroup;
 
 import org.allaymc.api.entity.ai.behavior.Behavior;
+import org.allaymc.api.entity.ai.behavior.BehaviorControl;
 import org.allaymc.api.entity.ai.controller.Controller;
 import org.allaymc.api.entity.ai.memory.MemoryStorage;
 import org.allaymc.api.entity.ai.route.RouteFinder;
 import org.allaymc.api.entity.ai.sensor.Sensor;
 
+import java.util.Objects;
 import java.util.Set;
 
 /**
- * {@code BehaviorGroup} exposes the behaviors, sensors, controllers, route
- * finder, and shared memories that drive one entity's AI. Implementations
- * coordinate these pieces during AI ticks and provide a deferred action queue
- * for work requiring the sequential entity tick.
+ * {@code BehaviorGroup} coordinates the behaviors, sensors, controllers,
+ * routing, and shared memories that drive one entity's AI. Implementations
+ * expose these components and provide a deferred action queue for work requiring
+ * the sequential entity tick. Sensors prepare observations before scheduling,
+ * behaviors publish intent, and controllers apply the resulting movement and
+ * orientation state.
+ *
+ * <p>
+ * Explicit behavior controls arbitrate ownership across core and ordinary
+ * behaviors, allowing independent responsibilities to progress together while
+ * preventing conflicting writers from running at once. Controllers can query
+ * active claims during the same AI tick to defer work such as obstacle jumping
+ * when a species behavior owns that resource. Implementations without ownership
+ * tracking retain the default false result, so callers must treat it as the
+ * absence of a reported claim rather than proof that no other code writes the
+ * control. Deferred actions preserve sequential world-mutation ordering.
  *
  * @author daoge_cmd
  */
@@ -55,14 +69,29 @@ public interface BehaviorGroup {
     MemoryStorage getMemoryStorage();
 
     /**
+     * Returns whether a currently running behavior declares the supplied
+     * control. Call this during the AI tick after behavior evaluation;
+     * implementations without ownership tracking may retain {@code false},
+     * which only means that no claim was reported.
+     *
+     * @param control control whose active claim is queried; must not be {@code null}
+     * @throws NullPointerException if {@code control} is {@code null}
+     */
+    default boolean hasActiveControlClaim(BehaviorControl control) {
+        Objects.requireNonNull(control, "control");
+        return false;
+    }
+
+    /**
      * Returns whether the group has a pending route refresh request.
      */
     boolean isRouteUpdateRequired();
 
     /**
-     * Sets the pending route refresh request for the group. A request permits
-     * recalculation during a later AI tick when a move target and an available
-     * route finder exist.
+     * Sets whether a route refresh is pending. A true value invalidates the
+     * current path before a later AI tick searches again when a move target and
+     * route finder exist. False clears an unsubmitted request but does not
+     * cancel submitted work.
      */
     void setRouteUpdateRequired(boolean routeUpdateRequired);
 

@@ -19,7 +19,8 @@ import org.joml.Vector3d;
  * {@code MeleeAttackExecutor} chases and attacks a living entity identified by
  * a memory key. The executor rejects dead targets and players outside survival
  * or adventure mode, stops beyond its tracking radius, and updates route
- * requests only when the target crosses a block boundary.
+ * requests when target identity or meaningful displacement invalidates the
+ * current pursuit destination.
  *
  * <p>
  * Attack eligibility combines range with a timer that resets only after
@@ -28,6 +29,17 @@ import org.joml.Vector3d;
  * successful hits from a burning attacker. Cleanup clears movement and look
  * targets, disables pitch, installs the default movement speed, and optionally
  * removes the target memory rather than restoring prior control settings.
+ *
+ * <p>
+ * Pursuit stores the target identity alongside its last route destination.
+ * The destination changes when a different target is selected, the current
+ * target moves four blocks from that goal, or the entity reaches the old goal
+ * while remaining outside attack range. Look tracking still follows the live
+ * target position, so visual tracking can remain responsive without replacing
+ * usable route segments for every small position update. Zombie nearest-player
+ * pursuits leave look-memory ownership to {@code ZombieIdleLookExecutor}, which
+ * also tracks detected players before movement starts; other melee executors
+ * continue to publish their own target look point.
  */
 public class MeleeAttackExecutor implements BehaviorExecutor {
 
@@ -37,6 +49,16 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
      * distance.
      */
     protected static final double DEFAULT_ATTACK_RANGE = Math.sqrt(2.5);
+    // Both thresholds decide when a retained pursuit goal is stale enough to replace its current route after
+    // meaningful target movement or arrival at the previous destination.
+    /**
+     * Squared block displacement that requires a new target route.
+     */
+    protected static final double TARGET_REPATH_DISTANCE_SQUARED = 16.0;
+    /**
+     * Squared block distance that counts as reaching the saved route goal.
+     */
+    protected static final double ROUTE_GOAL_REACHED_DISTANCE_SQUARED = 1.0;
 
     /**
      * Attack target runtime-ID key.
@@ -66,6 +88,10 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
      * Successful-hit fire transfer flag.
      */
     private final boolean canSpreadOnFire;
+    /**
+     * Whether the Zombie's core look behavior owns this nearest-player memory for this executor instance.
+     */
+    private final boolean playerLookManagedSeparately;
 
     /**
      * {@code attackTick} counts executions since activation or the last
@@ -77,6 +103,10 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
      * Latest resolved attack target position.
      */
     protected Vector3d lastTargetPos;
+    /**
+     * Runtime ID whose position supplied {@code lastTargetPos}.
+     */
+    protected Long lastTargetId;
 
     /**
      * Creates a melee executor using the default attack radius and preserving
@@ -111,7 +141,9 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
      * Creates a melee executor retaining target, movement, cleanup, cooldown,
      * and fire settings. Tracking and attack ranges are squared without sign
      * validation, so callers should supply meaningful nonnegative block
-     * distances.
+     * distances. When {@code targetIdMemory} is
+     * {@code MemoryTypes.NEAREST_PLAYER}, the Zombie core look behavior owns
+     * player tracking and this executor leaves shared look memory unchanged.
      */
     public MeleeAttackExecutor(MemoryType<Long> targetIdMemory, float speed, double maxSenseRange,
                                boolean clearTargetAfterLose, int coolDown, double attackRange, boolean canSpreadOnFire) {
@@ -123,6 +155,7 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
         this.coolDown = coolDown;
         this.attackRangeSquared = attackRange * attackRange;
         this.canSpreadOnFire = canSpreadOnFire;
+        this.playerLookManagedSeparately = targetIdMemory == MemoryTypes.NEAREST_PLAYER;
     }
 
     /**
@@ -132,6 +165,7 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
     public void onStart(EntityIntelligent entity) {
         attackTick = 0;
         lastTargetPos = null;
+        lastTargetId = null;
         entity.setMovementSpeed(speed);
         entity.setPitchEnabled(true);
     }
@@ -144,10 +178,13 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
      * changed them.
      *
      * <p>
-     * The move target follows every observed position, but route refresh
-     * requests occur only after a block-boundary change. Attacks require the
-     * incremented timer to exceed {@code coolDown}; only successful damage
-     * resets it. Failed damage still produces animation and sound, while
+     * The route destination retains one vector reference until the target
+     * changes identity, moves at least four blocks from the saved destination,
+     * or the entity reaches that destination while still outside attack range.
+     * These conditions keep small player movements from repeatedly invalidating
+     * asynchronous searches, while look tracking still uses the current target
+     * position. Attacks require the incremented timer to exceed {@code coolDown};
+     * only successful damage resets it. Failed damage still produces animation and sound, while
      * optional fire transfer extends the victim's burning time to at least
      * forty ticks.
      */
@@ -166,7 +203,8 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
         }
 
         var targetLoc = targetEntity.getLocation();
-        var distanceSquared = entity.getLocation().distanceSquared(targetLoc);
+        var entityLoc = entity.getLocation();
+        var distanceSquared = entityLoc.distanceSquared(targetLoc);
         if (distanceSquared > maxSenseRangeSquared) {
             return false;
         }
@@ -178,18 +216,24 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
             entity.setMovementSpeed(speed);
         }
 
-        var targetPos = new Vector3d(targetLoc.x(), targetLoc.y(), targetLoc.z());
-        entity.setMoveTarget(targetPos);
-        // Repath on block-boundary changes while retaining the exact target position,
-        // avoiding a new search for every small movement inside the same block.
-        if (lastTargetPos == null || isInDifferentBlock(lastTargetPos, targetPos)) {
+        boolean targetChanged = lastTargetId == null || !lastTargetId.equals(targetId);
+        boolean targetMovedEnough = lastTargetPos == null
+                || lastTargetPos.distanceSquared(targetLoc) >= TARGET_REPATH_DISTANCE_SQUARED;
+        boolean reachedOldDestination = lastTargetPos != null
+                && entityLoc.distanceSquared(lastTargetPos) <= ROUTE_GOAL_REACHED_DISTANCE_SQUARED
+                && distanceSquared > attackRangeSquared;
+        if (targetChanged || targetMovedEnough || reachedOldDestination) {
+            lastTargetPos = new Vector3d(targetLoc.x(), targetLoc.y(), targetLoc.z());
+            lastTargetId = targetId;
+            entity.setMoveTarget(lastTargetPos);
             entity.getBehaviorGroup().setRouteUpdateRequired(true);
         }
-        lastTargetPos = targetPos;
 
-        EntityControlHelper.setLookTarget(entity, new Vector3d(
-                targetLoc.x(), targetLoc.y() + targetEntity.getEyeHeight(), targetLoc.z()
-        ));
+        if (!playerLookManagedSeparately) {
+            EntityControlHelper.setLookTarget(entity, new Vector3d(
+                    targetLoc.x(), targetLoc.y() + targetEntity.getEyeHeight(), targetLoc.z()
+            ));
+        }
 
         if (distanceSquared <= attackRangeSquared && attackTick > coolDown) {
             var damage = getAttackDamage(entity, targetLiving);
@@ -213,17 +257,22 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Clears chase targets, disables pitch, and installs the default movement
+     * Clears chase movement, disables pitch, and installs the default movement
      * speed. The configured cleanup flag additionally clears target memory;
-     * previous pitch and speed values are not restored.
+     * previous pitch and speed values are not restored. Retaliation-target
+     * executors clear their look memory, while nearest-player executions leave
+     * it to the Zombie's core look behavior.
      */
     @Override
     public void onStop(EntityIntelligent entity) {
         EntityControlHelper.removeRouteTarget(entity);
-        EntityControlHelper.removeLookTarget(entity);
+        if (!playerLookManagedSeparately) {
+            EntityControlHelper.removeLookTarget(entity);
+        }
         entity.setPitchEnabled(false);
         entity.setMovementSpeed(MemoryTypes.MOVEMENT_SPEED.defaultData().get());
         lastTargetPos = null;
+        lastTargetId = null;
         if (clearTargetAfterLose) {
             entity.getMemoryStorage().clear(targetIdMemory);
         }
@@ -235,16 +284,6 @@ public class MeleeAttackExecutor implements BehaviorExecutor {
     @Override
     public void onInterrupt(EntityIntelligent entity) {
         onStop(entity);
-    }
-
-    /**
-     * Returns whether the two target positions occupy different floored block
-     * coordinates.
-     */
-    protected boolean isInDifferentBlock(Vector3d oldTargetPos, Vector3d newTargetPos) {
-        return Math.floor(oldTargetPos.x()) != Math.floor(newTargetPos.x()) ||
-               Math.floor(oldTargetPos.y()) != Math.floor(newTargetPos.y()) ||
-               Math.floor(oldTargetPos.z()) != Math.floor(newTargetPos.z());
     }
 
     /**
