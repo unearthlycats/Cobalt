@@ -1,0 +1,141 @@
+{
+  "format_version": "1.8.0",
+  "animations": {
+    "animation.fox.setup": {
+      "loop": true,
+      "bones": {
+        "body": {
+          "rotation": ["-this", 0.0, 0.0]
+        }
+      }
+    },
+    "animation.fox.crouch": {
+      "loop": true,
+      "bones": {
+        "body": {
+          "position": [0.0, -1.4, 0.0]
+        },
+        "head": {
+          "position": [0.0, -0.6, 0.0],
+          "relative_to": {
+            "rotation": "entity"
+          },
+          "rotation": [
+            "query.target_x_rotation - this",
+            "query.target_y_rotation - this",
+            0.0
+          ]
+        },
+        "leg0": { "position": [0.0, 1.2, 0.0] },
+        "leg1": { "position": [0.0, 1.2, 0.0] },
+        "leg2": { "position": [0.0, 1.2, 0.0] },
+        "leg3": { "position": [0.0, 1.2, 0.0] },
+        "tail": {
+          "rotation": [
+            -8.0,
+            "math.sin(query.life_time * 2.5) * 3.0",
+            0.0
+          ]
+        }
+      }
+    },
+    "animation.fox.wiggle": {
+      "loop": true,
+      "bones": {
+        "body": {
+          "position": [0.0, -1.4, 0.0],
+          "rotation": [
+            0.0,
+            "math.cos(query.life_time * 20.0 * 53.7) * 5.0 - this",
+            0.0
+          ]
+        },
+        "head": {
+          "position": [0.0, -0.6, 0.0],
+          "relative_to": {
+            "rotation": "entity"
+          },
+          "rotation": [
+            "query.target_x_rotation - this",
+            "query.target_y_rotation - this",
+            "20.0 * (1.0 - math.cos(math.clamp(query.anim_time / 0.8, 0.0, 1.0) * 180.0)) / 2.0"
+          ]
+        },
+        "leg0": { "position": [0.0, 1.2, 0.0] },
+        "leg1": { "position": [0.0, 1.2, 0.0] },
+        "leg2": { "position": [0.0, 1.2, 0.0] },
+        "leg3": { "position": [0.0, 1.2, 0.0] },
+        "tail": {
+          "rotation": [
+            -8.0,
+            "math.sin(query.life_time * 2.5) * 3.0",
+            0.0
+          ]
+        }
+      }
+    },
+    "animation.fox.pounce": {
+      "loop": true,
+      "bones": {
+        "body": {
+          "position": [0.0, -1.4, 0.0],
+          "rotation": [
+            "query.is_on_ground ? 0.0 : math.clamp(query.vertical_speed * -2.0, -12.0, 12.0)",
+            0.0,
+            0.0
+          ]
+        },
+        "head": {
+          "position": [0.0, -0.6, 0.0],
+          "relative_to": {
+            "rotation": "entity"
+          },
+          "rotation": [
+            "query.is_on_ground ? 0.0 : math.clamp(query.vertical_speed * 18.0, -35.0, 35.0)",
+            "query.target_y_rotation - this",
+            0.0
+          ]
+        },
+        "tail": {
+          "rotation": [
+            "query.is_on_ground ? 0.0 : query.vertical_speed * -12.0",
+            "math.sin(query.life_time * 2.5) * 3.0",
+            0.0
+          ]
+        },
+        "leg0": {
+          "position": [0.0, 1.2, 0.0],
+          "rotation": [
+            "query.is_on_ground ? 0.0 : math.clamp(query.vertical_speed * 28.0, -25.0, 25.0)",
+            0.0,
+            0.0
+          ]
+        },
+        "leg1": {
+          "position": [0.0, 1.2, 0.0],
+          "rotation": [
+            "query.is_on_ground ? 0.0 : math.clamp(query.vertical_speed * 28.0, -25.0, 25.0)",
+            0.0,
+            0.0
+          ]
+        },
+        "leg2": {
+          "position": [0.0, 1.2, 0.0],
+          "rotation": [
+            "query.is_on_ground ? 0.0 : math.clamp(query.vertical_speed * -42.0, -38.0, 38.0)",
+            0.0,
+            0.0
+          ]
+        },
+        "leg3": {
+          "position": [0.0, 1.2, 0.0],
+          "rotation": [
+            "query.is_on_ground ? 0.0 : math.clamp(query.vertical_speed * -42.0, -38.0, 38.0)",
+            0.0,
+            0.0
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "Allay Fox Animations",
+    "description": "Physics-synchronized stalking and pounce body animation for Foxes",
+    "uuid": "ac42db03-6c8c-489e-9dd7-31cdbd8af562",
+    "version": [1, 0, 6],
+    "min_engine_version": [1, 21, 0]
+  },
+  "modules": [
+    {
+      "description": "Fox client animation definitions",
+      "type": "resources",
+      "uuid": "64ebc6cb-b52b-46c9-b654-e7dc4ae7a2dc",
+      "version": [1, 0, 6]
+    }
+  ]
+}
