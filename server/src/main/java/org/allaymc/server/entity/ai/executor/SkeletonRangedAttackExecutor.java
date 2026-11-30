@@ -1,32 +1,33 @@
 package org.allaymc.server.entity.ai.executor;
 
+import org.allaymc.api.container.ContainerTypes;
 import org.allaymc.api.entity.Entity;
 import org.allaymc.api.entity.EntityInitInfo;
 import org.allaymc.api.entity.ai.behavior.BehaviorExecutor;
 import org.allaymc.api.entity.ai.memory.MemoryTypes;
+import org.allaymc.api.entity.component.EntityContainerHolderComponent;
+import org.allaymc.api.entity.component.EntityPhysicsComponent;
 import org.allaymc.api.entity.damage.DamageContainer;
 import org.allaymc.api.entity.effect.EffectTypes;
 import org.allaymc.api.entity.interfaces.EntityArrow;
 import org.allaymc.api.entity.interfaces.EntityIntelligent;
 import org.allaymc.api.entity.interfaces.EntityLiving;
 import org.allaymc.api.entity.interfaces.EntityPlayer;
-import org.allaymc.api.entity.component.EntityContainerHolderComponent;
 import org.allaymc.api.entity.type.EntityTypes;
+import org.allaymc.api.item.type.ItemTypes;
 import org.allaymc.api.math.MathUtils;
 import org.allaymc.api.math.location.Location3dc;
 import org.allaymc.api.player.GameMode;
 import org.allaymc.api.world.sound.SimpleSound;
 import org.allaymc.server.entity.ai.sensor.EntityPerception;
 import org.joml.Vector3d;
-import org.allaymc.api.container.ContainerTypes;
-import org.allaymc.api.item.type.ItemTypes;
 
 /**
  * {@code SkeletonRangedAttackExecutor} performs species-appropriate ranged
- * skeleton combat using Allay's existing arrow entity, route finder, look
- * controller, and memory system. The executor pursues targets outside its
- * preferred firing band, holds a line when in range, charges shots, applies
- * cooldown, and retains a close-range fallback so it does not freeze near prey.
+ * skeleton combat using Allay's existing arrow entity, route finder, look controller, and memory system. It pursues
+ * targets outside species-specific firing range or behind blocked sight, then removes route intent and horizontal
+ * momentum while charging and firing at a visible target. A separate tracking range lets pursuit continue before the
+ * target enters the firing band, and the close-range fallback preserves melee behavior.
  *
  * <p>
  * Stray arrows receive a slower target effect through the hit pipeline where
@@ -37,14 +38,6 @@ import org.allaymc.api.item.type.ItemTypes;
  */
 public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
 
-    /**
-     * Preferred minimum squared firing distance.
-     */
-    private static final double PREFERRED_RANGE_SQUARED = 4 * 4;
-    /**
-     * Maximum tracking squared distance.
-     */
-    private static final double MAX_RANGE_SQUARED = 16 * 16;
     /**
      * Close melee fallback squared distance.
      */
@@ -67,6 +60,10 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
      */
     private Long routeTargetId;
     /**
+     * Whether horizontal pursuit was already stopped for the current firing stance.
+     */
+    private boolean stationaryForShot;
+    /**
      * Shot or melee cooldown in entity ticks.
      */
     private int cooldownTicks;
@@ -86,19 +83,19 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
         /**
          * Ordinary Skeleton firing profile.
          */
-        SKELETON(3.0f, 35, 16),
+        SKELETON(3.0f, 35, 16, 32),
         /**
          * Stray firing profile with slowed arrows.
          */
-        STRAY(3.0f, 40, 16),
+        STRAY(3.0f, 40, 16, 32),
         /**
          * Bogged firing profile with poisonous mushroom drops outside combat.
          */
-        BOGGED(2.5f, 40, 14),
+        BOGGED(2.5f, 40, 14, 30),
         /**
          * Wither Skeleton melee-and-fire profile.
          */
-        WITHER_SKELETON(4.0f, 30, 12);
+        WITHER_SKELETON(4.0f, 30, 12, 28);
 
         /**
          * Arrow or fallback melee damage.
@@ -109,28 +106,41 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
          */
         private final int cooldown;
         /**
-         * Effective ranged pursuit radius.
+         * Species firing range in blocks.
          */
         private final int range;
+        /**
+         * Maximum distance at which the species retains a target and pursues.
+         */
+        private final int trackingRange;
 
         /**
-         * Creates a species ranged profile.
+         * Creates a species ranged profile with a distinct pursuit range.
          *
          * @param damage arrow or melee damage
          * @param cooldown ticks until another action
-         * @param range target tracking range
+         * @param range target firing range in blocks
+         * @param trackingRange outer pursuit range in blocks
          */
-        Profile(float damage, int cooldown, int range) {
+        Profile(float damage, int cooldown, int range, int trackingRange) {
             this.damage = damage;
             this.cooldown = cooldown;
             this.range = range;
+            this.trackingRange = trackingRange;
         }
 
         /**
-         * Returns the effective target range in blocks.
+         * Returns the maximum visible-target distance at which this profile fires.
          */
         public int getRange() {
             return range;
+        }
+
+        /**
+         * Returns the maximum distance for retaining and pursuing targets.
+         */
+        public int getTrackingRange() {
+            return trackingRange;
         }
     }
 
@@ -155,8 +165,10 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
     @Override
     public void onStart(EntityIntelligent skeleton) {
         routeTargetId = null;
+        stationaryForShot = false;
         cooldownTicks = 0;
         chargeTicks = 0;
+        setBowDraw(skeleton, false);
         skeleton.setMovementSpeed(0.23f);
         skeleton.setPitchEnabled(true);
         if (profile != Profile.WITHER_SKELETON
@@ -177,7 +189,7 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
     public boolean execute(EntityIntelligent skeleton) {
         if (cooldownTicks > 0) {
             cooldownTicks--;
-            chargeTicks = 0;
+            resetCharge(skeleton);
         }
 
         var targetId = skeleton.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET);
@@ -198,8 +210,7 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
 
         var targetLocation = target.getLocation();
         double distanceSquared = skeleton.getLocation().distanceSquared(targetLocation);
-        if (distanceSquared > profile.range * profile.range
-                || distanceSquared > MAX_RANGE_SQUARED) {
+        if (distanceSquared > profile.trackingRange * profile.trackingRange) {
             clearState(skeleton);
             return false;
         }
@@ -209,37 +220,38 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
             EntityControlHelper.setLookTarget(skeleton, lookTarget);
         }
 
-        if (!EntityPerception.hasLineOfSight(skeleton, target)) {
-            resetCharge();
+        if (!EntityPerception.hasLineOfSight(skeleton, target)
+                || distanceSquared > profile.range * profile.range) {
+            resetCharge(skeleton);
             updateRoute(skeleton, targetId, targetLocation);
             return true;
         }
 
         if (distanceSquared <= MELEE_RANGE_SQUARED) {
+            setBowDraw(skeleton, false);
             clearRoute(skeleton);
+            stopHorizontalPursuit(skeleton);
             if (cooldownTicks == 0) {
                 chargeTicks++;
                 if (chargeTicks >= 8) {
                     performMelee(skeleton, livingTarget);
                     cooldownTicks = profile.cooldown;
-                    chargeTicks = 0;
+                    resetCharge(skeleton);
                 }
             }
             return true;
         }
 
-        if (distanceSquared < PREFERRED_RANGE_SQUARED) {
-            clearRoute(skeleton);
-        } else {
-            updateRoute(skeleton, targetId, targetLocation);
-        }
+        clearRoute(skeleton);
+        stopHorizontalPursuit(skeleton);
 
         if (cooldownTicks == 0) {
+            setBowDraw(skeleton, profile != Profile.WITHER_SKELETON);
             chargeTicks++;
             if (chargeTicks >= 20) {
                 fireArrow(skeleton, livingTarget);
                 cooldownTicks = profile.cooldown;
-                chargeTicks = 0;
+                resetCharge(skeleton);
             }
         }
         return true;
@@ -274,7 +286,9 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
     private void fireArrow(EntityIntelligent skeleton, EntityLiving target) {
         var skeletonLocation = skeleton.getLocation();
         var targetLocation = target.getLocation();
-        var targetMotion = target.getMotion();
+        var targetMotion = target instanceof EntityPhysicsComponent physics
+                ? physics.getMotion()
+                : new Vector3d();
         double distance = Math.sqrt(skeletonLocation.distanceSquared(targetLocation));
         double leadSeconds = Math.min(1.0, distance / 24.0);
         double predictedX = targetLocation.x() + targetMotion.x() * leadSeconds;
@@ -311,6 +325,7 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
         skeleton.getDimension().getEntityManager().addEntity(arrow);
         skeleton.getDimension().addSound(shootLocation, SimpleSound.BOW_SHOOT);
         skeleton.applyAction(org.allaymc.api.entity.action.SimpleEntityAction.SWING_ARM);
+        setBowDraw(skeleton, false);
     }
 
     /**
@@ -336,12 +351,28 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
      * Retains a route only for target identity changes or meaningful 4-block movement.
      */
     private void updateRoute(EntityIntelligent skeleton, long targetId, Location3dc location) {
+        stationaryForShot = false;
         if (routeTargetId == null || routeTargetId != targetId
                 || routeTarget.distanceSquared(location) >= ROUTE_REFRESH_SQUARED) {
             routeTarget.set(location.x(), location.y(), location.z());
             routeTargetId = targetId;
             EntityControlHelper.setRouteTarget(skeleton, routeTarget);
         }
+    }
+
+    /**
+     * Removes residual horizontal route momentum once on entering a visible firing or melee stance. Later calls preserve
+     * external motion so a hit or other physics impulse is not repeatedly cancelled during the charge.
+     */
+    private void stopHorizontalPursuit(EntityIntelligent skeleton) {
+        if (stationaryForShot) {
+            return;
+        }
+        var motion = skeleton.getMotion();
+        if (motion.x() != 0 || motion.z() != 0) {
+            skeleton.setMotion(new Vector3d(0, motion.y(), 0));
+        }
+        stationaryForShot = true;
     }
 
     /**
@@ -352,7 +383,7 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
         if (skeleton.getLookTarget() == lookTarget) {
             EntityControlHelper.removeLookTarget(skeleton);
         }
-        resetCharge();
+        resetCharge(skeleton);
     }
 
     /**
@@ -366,7 +397,23 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
     /**
      * Resets local charge ticks.
      */
-    private void resetCharge() {
+    private void resetCharge(EntityIntelligent skeleton) {
         chargeTicks = 0;
+        setBowDraw(skeleton, false);
+    }
+
+    /**
+     * Publishes the held-bow animation state for bow-using Skeleton variants only.
+     */
+    private void setBowDraw(EntityIntelligent skeleton, boolean drawing) {
+        if (profile == Profile.WITHER_SKELETON) {
+            return;
+        }
+        var memory = skeleton.getMemoryStorage();
+        if (Boolean.TRUE.equals(memory.get(MemoryTypes.SKELETON_DRAWING_BOW)) == drawing) {
+            return;
+        }
+        memory.put(MemoryTypes.SKELETON_DRAWING_BOW, drawing);
+        skeleton.getBehaviorGroup().addSyncedAction(skeleton::broadcastState);
     }
 }

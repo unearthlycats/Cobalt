@@ -178,13 +178,25 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     // Period counters follow configured behavior order so equal-priority
     // candidates receive stable control arbitration across AI ticks.
     /**
-     * Per-sensor elapsed group ticks.
+     * {@code orderedSensors}, {@code orderedCoreBehaviors}, and {@code orderedBehaviors} snapshot the configured sets
+     * once at binding, so one AI tick walks stable indices instead of hashing behavior objects. They are non-null only
+     * after {@code initPeriodCounters} has run for the bound entity.
      */
-    protected transient Map<Sensor, Integer> sensorPeriodCounters;
+    protected transient Sensor[] orderedSensors;
     /**
-     * Core and ordinary evaluation tick counters.
+     * Configurations ordered for evaluation; ordinary behaviors use descending priority with insertion order
+     * breaking ties, which fixes the equal-priority arbitration order once instead of sorting on every tick.
      */
-    protected transient Map<Behavior, Integer> coreBehaviorPeriodCounters, behaviorPeriodCounters;
+    protected transient Behavior[] orderedCoreBehaviors, orderedBehaviors;
+    /**
+     * Per-sensor elapsed group ticks indexed in parallel with {@code orderedSensors}; primitive counters avoid a
+     * boxed {@code Integer} replacement for every sensor on every AI tick.
+     */
+    protected transient int[] sensorPeriodCounters;
+    /**
+     * Evaluation counters indexed in parallel with their ordered behavior arrays.
+     */
+    protected transient int[] coreBehaviorPeriodCounters, behaviorPeriodCounters;
     // Both running sets record scheduler ownership. Claims arbitrate across them,
     // and termination removes membership even when lifecycle cleanup fails.
     /**
@@ -195,6 +207,12 @@ public class BehaviorGroupImpl implements BehaviorGroup {
      * Currently executing ordinary behaviors.
      */
     protected transient Set<Behavior> runningBehaviors;
+    /**
+     * Reusable snapshot buffer for one execution pass. Its length is the larger configured behavior count, so it can
+     * always hold every member of either running set without allocating an array per AI tick. It is only valid inside
+     * one {@code tickRunningBehaviors} call, which clears the entries it used.
+     */
+    protected transient Behavior[] tickSnapshot;
 
     /**
      * {@code entity} identifies the single intelligent entity bound to this
@@ -317,20 +335,27 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     protected void initPeriodCounters() {
         routeRetryTick = 0;
         routeRetryFailures = 0;
-        sensorPeriodCounters = new HashMap<>();
-        for (var sensor : sensors) {
-            sensorPeriodCounters.put(sensor, 0);
-        }
-        coreBehaviorPeriodCounters = new LinkedHashMap<>();
-        for (var behavior : coreBehaviors) {
-            coreBehaviorPeriodCounters.put(behavior, 0);
-        }
-        behaviorPeriodCounters = new LinkedHashMap<>();
-        for (var behavior : behaviors) {
-            behaviorPeriodCounters.put(behavior, 0);
-        }
+        orderedSensors = sensors.toArray(new Sensor[0]);
+        sensorPeriodCounters = new int[orderedSensors.length];
+        orderedCoreBehaviors = coreBehaviors.toArray(new Behavior[0]);
+        coreBehaviorPeriodCounters = new int[orderedCoreBehaviors.length];
+        orderedBehaviors = orderedByPriorityDescending(behaviors);
+        behaviorPeriodCounters = new int[orderedBehaviors.length];
+        tickSnapshot = new Behavior[Math.max(orderedCoreBehaviors.length, orderedBehaviors.length)];
         runningCoreBehaviors = new LinkedHashSet<>();
         runningBehaviors = new LinkedHashSet<>();
+    }
+
+    /**
+     * Returns the supplied behaviors in the order the scheduler evaluates them: descending priority, with the
+     * configured insertion order breaking ties. Sorting once here replaces a per-tick sort of the eligible candidates
+     * and preserves the documented tie-break rule, because the sort is stable and the input order is the configured
+     * order.
+     */
+    private static Behavior[] orderedByPriorityDescending(Set<Behavior> behaviors) {
+        var ordered = behaviors.toArray(new Behavior[0]);
+        Arrays.sort(ordered, Comparator.comparingInt(Behavior::getPriority).reversed());
+        return ordered;
     }
 
     /**
@@ -341,13 +366,14 @@ public class BehaviorGroupImpl implements BehaviorGroup {
      */
     protected void collectSensorData(EntityIntelligent entity) {
         if (sensorPeriodCounters == null) return;
-        for (var sensor : sensors) {
-            int counter = sensorPeriodCounters.getOrDefault(sensor, 0) + 1;
+        for (int index = 0; index < orderedSensors.length; index++) {
+            var sensor = orderedSensors[index];
+            int counter = sensorPeriodCounters[index] + 1;
             if (counter >= sensor.getPeriod()) {
                 sensor.sense(entity);
                 counter = 0;
             }
-            sensorPeriodCounters.put(sensor, counter);
+            sensorPeriodCounters[index] = counter;
         }
     }
 
@@ -366,12 +392,15 @@ public class BehaviorGroupImpl implements BehaviorGroup {
      */
     protected void evaluateCoreBehaviors(EntityIntelligent entity) {
         if (coreBehaviorPeriodCounters == null) return;
-        for (var behavior : coreBehaviors) {
+        for (int index = 0; index < orderedCoreBehaviors.length; index++) {
+            var behavior = orderedCoreBehaviors[index];
             if (runningCoreBehaviors.contains(behavior)) continue;
-            int counter = coreBehaviorPeriodCounters.getOrDefault(behavior, 0) + 1;
-            coreBehaviorPeriodCounters.put(behavior, counter);
-            if (counter < behavior.getPeriod()) continue;
-            coreBehaviorPeriodCounters.put(behavior, 0);
+            int counter = coreBehaviorPeriodCounters[index] + 1;
+            if (counter < behavior.getPeriod()) {
+                coreBehaviorPeriodCounters[index] = counter;
+                continue;
+            }
+            coreBehaviorPeriodCounters[index] = 0;
             if (behavior.evaluate(entity)) {
                 tryStartBehavior(entity, behavior, runningCoreBehaviors);
             }
@@ -395,19 +424,19 @@ public class BehaviorGroupImpl implements BehaviorGroup {
      */
     protected void evaluateBehaviors(EntityIntelligent entity) {
         if (behaviorPeriodCounters == null) return;
-        var eligible = new ArrayList<Behavior>();
-        for (var behavior : behaviors) {
+        for (int index = 0; index < orderedBehaviors.length; index++) {
+            var behavior = orderedBehaviors[index];
             if (runningBehaviors.contains(behavior)) continue;
-            int counter = behaviorPeriodCounters.getOrDefault(behavior, 0) + 1;
-            behaviorPeriodCounters.put(behavior, counter);
-            if (counter < behavior.getPeriod()) continue;
-            behaviorPeriodCounters.put(behavior, 0);
-            if (behavior.evaluate(entity)) {
-                eligible.add(behavior);
+            int counter = behaviorPeriodCounters[index] + 1;
+            if (counter < behavior.getPeriod()) {
+                behaviorPeriodCounters[index] = counter;
+                continue;
             }
-        }
-        eligible.sort(Comparator.comparingInt(Behavior::getPriority).reversed());
-        for (var behavior : eligible) {
+            behaviorPeriodCounters[index] = 0;
+            if (!behavior.evaluate(entity)) continue;
+            // Starting immediately is equivalent to the former collect-sort-start pass because orderedBehaviors is
+            // already in descending priority with configured order breaking ties, and tryStartBehavior compares each
+            // candidate against work that earlier iterations of this same loop already activated.
             tryStartBehavior(entity, behavior, runningBehaviors);
         }
     }
@@ -434,24 +463,41 @@ public class BehaviorGroupImpl implements BehaviorGroup {
             Behavior candidate,
             Set<Behavior> destination
     ) {
-        var conflicts = new ArrayList<Behavior>();
-        for (var active : allRunningBehaviors()) {
-            if (active == candidate) {
-                continue;
-            }
-            boolean controlsConflict = !Collections.disjoint(candidate.getControls(), active.getControls());
-            boolean legacyPriorityConflict = destination == runningBehaviors
-                    && runningBehaviors.contains(active)
-                    && (!candidate.usesControlArbitration() || !active.usesControlArbitration())
-                    && candidate.getPriority() != active.getPriority();
-            if (!controlsConflict && !legacyPriorityConflict) continue;
-            if (active.getPriority() >= candidate.getPriority()) {
+        boolean ordinaryPass = destination == runningBehaviors;
+        // First inspection proves that every conflicting owner is strictly lower priority; only then may the
+        // candidate preempt, so a blocked candidate never interrupts one owner before discovering another that holds.
+        for (var active : runningCoreBehaviors) {
+            if (active != candidate && conflicts(candidate, active, false)
+                    && active.getPriority() >= candidate.getPriority()) {
                 return;
             }
-            conflicts.add(active);
         }
-        for (var active : conflicts) {
-            interruptBehavior(entity, active);
+        for (var active : runningBehaviors) {
+            if (active != candidate && conflicts(candidate, active, ordinaryPass)
+                    && active.getPriority() >= candidate.getPriority()) {
+                return;
+            }
+        }
+        // Conflicts resolved above are all lower priority. The snapshot decouples this loop from the set mutations that
+        // interruption callbacks may cause, and no list is allocated when nothing needs preempting.
+        boolean coreConflict = false;
+        for (var active : runningCoreBehaviors) {
+            if (active != candidate && conflicts(candidate, active, false)) {
+                coreConflict = true;
+                break;
+            }
+        }
+        boolean ordinaryConflict = false;
+        if (!coreConflict) {
+            for (var active : runningBehaviors) {
+                if (active != candidate && conflicts(candidate, active, ordinaryPass)) {
+                    ordinaryConflict = true;
+                    break;
+                }
+            }
+        }
+        if (coreConflict || ordinaryConflict) {
+            preemptConflicts(entity, candidate, ordinaryPass);
         }
         try {
             candidate.onStart(entity);
@@ -464,13 +510,41 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     }
 
     /**
-     * Returns active behaviors in core-then-ordinary order for control arbitration.
+     * Returns whether a candidate and one active behavior contend for the same scheduler resource. Explicit control
+     * claims conflict on any shared claim. Legacy behaviors additionally conflict with every ordinary owner at a
+     * different priority, which preserves the original priority-only arbitration for implementations that never opted
+     * into control claims; {@code ordinaryPass} restricts that rule to the ordinary candidate pass, matching the
+     * scheduler contract that core work is never blocked by a priority difference alone.
      */
-    protected List<Behavior> allRunningBehaviors() {
-        var active = new ArrayList<Behavior>(runningCoreBehaviors.size() + runningBehaviors.size());
-        active.addAll(runningCoreBehaviors);
-        active.addAll(runningBehaviors);
-        return active;
+    protected boolean conflicts(Behavior candidate, Behavior active, boolean ordinaryPass) {
+        if (!Collections.disjoint(candidate.getControls(), active.getControls())) {
+            return true;
+        }
+        return ordinaryPass
+                && runningBehaviors.contains(active)
+                && (!candidate.usesControlArbitration() || !active.usesControlArbitration())
+                && candidate.getPriority() != active.getPriority();
+    }
+
+    /**
+     * Interrupts every active behavior that conflicts with a candidate already proven to outrank them all.
+     * The active sets are copied first because interruption callbacks may start or stop other behaviors; without the
+     * copy the loop would observe a concurrently mutated set. A failed interruption propagates after the terminating
+     * behavior has released its claims, leaving earlier preemptions stopped rather than restoring them.
+     */
+    protected void preemptConflicts(EntityIntelligent entity, Behavior candidate, boolean ordinaryPass) {
+        var coreSnapshot = runningCoreBehaviors.toArray(new Behavior[0]);
+        for (var active : coreSnapshot) {
+            if (active != candidate && conflicts(candidate, active, false)) {
+                interruptBehavior(entity, active);
+            }
+        }
+        var ordinarySnapshot = runningBehaviors.toArray(new Behavior[0]);
+        for (var active : ordinarySnapshot) {
+            if (active != candidate && conflicts(candidate, active, ordinaryPass)) {
+                interruptBehavior(entity, active);
+            }
+        }
     }
 
     /**
@@ -513,21 +587,33 @@ public class BehaviorGroupImpl implements BehaviorGroup {
      * transitions fail, so scheduler membership cannot retain a failed owner.
      */
     private void tickRunningBehaviors(EntityIntelligent entity, Set<Behavior> running) {
-        if (running == null) return;
-        for (var behavior : new ArrayList<>(running)) {
-            if (!running.contains(behavior)) {
-                continue;
+        if (running == null || running.isEmpty()) return;
+        var snapshot = tickSnapshot;
+        int captured = 0;
+        for (var behavior : running) {
+            snapshot[captured++] = behavior;
+        }
+        try {
+            for (int index = 0; index < captured; index++) {
+                var behavior = snapshot[index];
+                // Skip members removed by an earlier lifecycle callback in this same pass.
+                if (!running.contains(behavior)) {
+                    continue;
+                }
+                boolean shouldContinue;
+                try {
+                    shouldContinue = behavior.execute(entity);
+                } catch (RuntimeException | Error failure) {
+                    terminateBehavior(entity, behavior, true, failure);
+                    throw failure;
+                }
+                if (!shouldContinue) {
+                    terminateBehavior(entity, behavior, false, null);
+                }
             }
-            boolean shouldContinue;
-            try {
-                shouldContinue = behavior.execute(entity);
-            } catch (RuntimeException | Error failure) {
-                terminateBehavior(entity, behavior, true, failure);
-                throw failure;
-            }
-            if (!shouldContinue) {
-                terminateBehavior(entity, behavior, false, null);
-            }
+        } finally {
+            // Clear only the slots written above so the buffer cannot retain behavior references between ticks.
+            Arrays.fill(snapshot, 0, captured, null);
         }
     }
 

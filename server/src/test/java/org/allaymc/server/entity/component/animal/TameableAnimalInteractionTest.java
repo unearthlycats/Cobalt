@@ -36,6 +36,32 @@ import static org.mockito.Mockito.when;
 class TameableAnimalInteractionTest {
 
     /**
+     * Feeds a fish to an Ocelot, consuming it and publishing an accepted
+     * interaction without assigning a Cat or Wolf owner UUID.
+     */
+    @Test
+    void ocelotFishFeedingRemainsUntamed() {
+        var dimension = mock(Dimension.class);
+        var entity = mock(Entity.class);
+        var player = mock(EntityPlayer.class);
+        var item = mock(ItemStack.class);
+        var random = mock(RandomGenerator.class);
+        doReturn(org.allaymc.api.entity.type.EntityTypes.OCELOT).when(entity).getEntityType();
+        when(entity.getDimension()).thenReturn(dimension);
+        when(entity.getLocation()).thenReturn(new Location3d(0, 0, 0, dimension));
+        when(player.getGameMode()).thenReturn(GameMode.SURVIVAL);
+        doReturn(ItemTypes.COD).when(item).getItemType();
+        when(item.getCount()).thenReturn(1);
+        when(random.nextInt(3)).thenReturn(0);
+
+        assertTrue(TameableAnimalInteraction.handle(entity, player, item, random));
+
+        verify(item).reduceCount(1);
+        verify(entity).applyAction(SimpleEntityAction.IN_LOVE);
+        verify(entity, org.mockito.Mockito.never()).broadcastState();
+    }
+
+    /**
      * Stores a successful Wolf owner and consumes one bone through the entity interaction handler.
      */
     @Test

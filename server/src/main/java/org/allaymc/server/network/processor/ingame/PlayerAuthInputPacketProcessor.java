@@ -10,6 +10,7 @@ import org.allaymc.api.block.type.BlockState;
 import org.allaymc.api.block.type.BlockTypes;
 import org.allaymc.api.eventbus.event.block.BlockBreakEvent;
 import org.allaymc.api.eventbus.event.player.PlayerJumpEvent;
+import org.allaymc.api.eventbus.event.player.PlayerInteractEvent;
 import org.allaymc.api.eventbus.event.player.PlayerPunchAirEvent;
 import org.allaymc.api.eventbus.event.player.PlayerPunchBlockEvent;
 import org.allaymc.api.eventbus.event.server.PlayerControlModeUpdateEvent;
@@ -58,10 +59,12 @@ import java.util.Set;
  * because their protocol definition advertises a maximum mining duration.
  * {@code startBreak} seeds one progress increment, and admitted input packets add
  * further increments using a twenty-tick conversion rather than elapsed receive
- * time. Rejected predictions resend both block
- * layers; stopping clears tracking only after its stop action succeeds. These
- * mutable fields have no independent locking, so this processor does not provide
- * concurrent admission guarantees.
+ * time. A unified player interaction event gates each block-break start before
+ * fire handling and punch callbacks; cancellation restores the target and adjacent
+ * block layers. Rejected predictions resend both block layers; stopping clears
+ * tracking only after its stop action succeeds. These mutable fields have no
+ * independent locking, so this processor does not provide concurrent admission
+ * guarantees.
  *
  * @author Cool_Loong | daoge_cmd
  */
@@ -227,9 +230,10 @@ public class PlayerAuthInputPacketProcessor extends PacketProcessor<PlayerAuthIn
     }
 
     /**
-     * Starts tracking a block after stopping any previously active break.
-     * An invalid face abandons the newly captured state, and callers perform
-     * permission and reach checks before invoking this helper.
+     * Starts tracking a block after stopping any previously active break. An invalid
+     * face abandons the attempt, and callers perform permission and reach checks
+     * before invoking this helper. The unified interaction event runs before
+     * adjacent-fire handling; cancellation restores both affected block positions.
      *
      * <p>
      * Adjacent fire gets its own cancellable break event before punch handling.
@@ -252,18 +256,37 @@ public class PlayerAuthInputPacketProcessor extends PacketProcessor<PlayerAuthIn
             return;
         }
 
-        this.blockToBreak = dimension.getBlockState(x, y, z);
-        this.faceToBreak = BlockFace.fromIndex(blockFaceId);
-        if (this.faceToBreak == null) {
+        var blockStateToBreak = dimension.getBlockState(x, y, z);
+        var faceToBreak = BlockFace.fromIndex(blockFaceId);
+        if (faceToBreak == null) {
             log.debug("Player {} tried to break a block with an invalid face {}", player.getOriginName(), blockFaceId);
-            this.blockToBreak = null;
             return;
         }
+
+        var block = new Block(blockStateToBreak, new Position3i(x, y, z, dimension));
+        var interactEvent = new PlayerInteractEvent(
+                entity,
+                PlayerInteractEvent.Action.LEFT_CLICK_BLOCK,
+                entity.getItemInHand(),
+                block,
+                faceToBreak,
+                null
+        );
+        if (!interactEvent.call()) {
+            // A rejected start can leave local crack or fire prediction visible; restore both affected positions.
+            revertClientBlockPrediction(player, x, y, z);
+            var adjacent = faceToBreak.offsetPos(x, y, z);
+            revertClientBlockPrediction(player, adjacent.x(), adjacent.y(), adjacent.z());
+            return;
+        }
+
+        this.blockToBreak = blockStateToBreak;
+        this.faceToBreak = faceToBreak;
 
         // Fire occupies the clicked face independently of the target block;
         // offer its removal separately before initializing feedback for the
         // block being broken.
-        var sidePos = this.faceToBreak.offsetPos(x, y, z);
+        var sidePos = faceToBreak.offsetPos(x, y, z);
         var sideBlock = dimension.getBlockState(sidePos);
         if (sideBlock.getBlockType() == BlockTypes.FIRE || sideBlock.getBlockType() == BlockTypes.SOUL_FIRE) {
             var event = new BlockBreakEvent(new Block(sideBlock, new Position3i(sidePos, dimension)), entity.getItemInHand(), entity);
@@ -282,7 +305,6 @@ public class PlayerAuthInputPacketProcessor extends PacketProcessor<PlayerAuthIn
         this.breakingPosY = y;
         this.breakingPosZ = z;
 
-        var block = new Block(blockToBreak, new Position3i(x, y, z, dimension));
         var event = new PlayerPunchBlockEvent(entity, block, faceToBreak);
         if (event.call()) {
             this.blockToBreak.getBlockType().getBlockBehavior().onPunch(block, faceToBreak, entity.getItemInHand(), entity);
@@ -339,8 +361,8 @@ public class PlayerAuthInputPacketProcessor extends PacketProcessor<PlayerAuthIn
 
     /**
      * Completes a prediction only for the currently tracked block coordinates.
-     * A different position is ignored, while insufficient progress resends both
-     * server block layers and leaves the active break available for later progress.
+     * A different position resends both current block layers without changing the
+     * active break, while insufficient progress also restores the prediction.
      *
      * <p>
      * Permitted completion invokes {@code doBlockBreak} before {@code stopBreak}.
@@ -351,6 +373,9 @@ public class PlayerAuthInputPacketProcessor extends PacketProcessor<PlayerAuthIn
     protected void completeBreak(Player player, int x, int y, int z) {
         if (this.breakingPosX != x || this.breakingPosY != y || this.breakingPosZ != z) {
             log.debug("Player {} tried to complete breaking a different block", player.getOriginName());
+            // A cancelled or stale start can still be followed by a client-predicted
+            // destroy, so resend both current layers before returning.
+            revertClientBlockPrediction(player, x, y, z);
             return;
         }
 
@@ -548,9 +573,19 @@ public class PlayerAuthInputPacketProcessor extends PacketProcessor<PlayerAuthIn
                     }
                 }
                 case MISSED_SWING -> {
-                    var event = new PlayerPunchAirEvent(entity);
-                    if (event.call()) {
-                        entity.getDimension().addSound(entity.getLocation(), new AttackSound(false));
+                    var interactEvent = new PlayerInteractEvent(
+                            entity,
+                            PlayerInteractEvent.Action.LEFT_CLICK_AIR,
+                            entity.getItemInHand(),
+                            null,
+                            null,
+                            null
+                    );
+                    if (interactEvent.call()) {
+                        var event = new PlayerPunchAirEvent(entity);
+                        if (event.call()) {
+                            entity.getDimension().addSound(entity.getLocation(), new AttackSound(false));
+                        }
                     }
                 }
             }

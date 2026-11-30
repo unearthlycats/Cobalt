@@ -13,6 +13,7 @@ import org.allaymc.api.math.location.Location3d;
 import org.allaymc.api.player.GameMode;
 import org.allaymc.api.world.Dimension;
 import org.allaymc.api.world.manager.EntityManager;
+import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -27,8 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 /**
  * {@code SkeletonRangedAttackExecutorTest} verifies close-range fallback and
  * species effects without weakening the ranged behavior's target or cooldown rules.
- * It protects Wither Skeleton melee Wither application and verifies a Stray
- * close target receives slowness rather than only generic damage.
+ * It also protects the Bedrock bow-draw state used during a Skeleton's charge interval.
  */
 class SkeletonRangedAttackExecutorTest {
 
@@ -74,6 +74,67 @@ class SkeletonRangedAttackExecutorTest {
     }
 
     /**
+     * Keeps the bow-draw memory active during a visible ranged charge and clears it when combat stops. No arrow may
+     * be created before the full charge interval completes.
+     */
+    @Test
+    void rangedChargePublishesBowDrawUntilCombatStops() {
+        var fixture = fixture(8.0, GameMode.SURVIVAL);
+        when(fixture.memory.get(MemoryTypes.SKELETON_DRAWING_BOW)).thenReturn(false, false, true);
+        var executor = new SkeletonRangedAttackExecutor(
+                SkeletonRangedAttackExecutor.Profile.SKELETON
+        );
+        executor.onStart(fixture.skeleton);
+
+        for (int tick = 0; tick < 19; tick++) {
+            assertTrue(executor.execute(fixture.skeleton));
+        }
+
+        verify(fixture.memory).put(MemoryTypes.SKELETON_DRAWING_BOW, true);
+        verify(fixture.skeleton.getDimension().getEntityManager(), never()).addEntity(any());
+
+        executor.onStop(fixture.skeleton);
+
+        verify(fixture.memory).put(MemoryTypes.SKELETON_DRAWING_BOW, false);
+    }
+
+    /**
+     * Stops horizontal route momentum and clears pursuit while a visible target remains in the firing band.
+     * The Skeleton retains vertical motion so gravity and collision continue to govern its position.
+     */
+    @Test
+    void visibleTargetInFiringRangeStopsPursuit() {
+        var fixture = fixture(8.0, GameMode.SURVIVAL);
+        when(fixture.skeleton.getMotion()).thenReturn(new Vector3d(0.2, -0.1, 0.1));
+        var executor = new SkeletonRangedAttackExecutor(
+                SkeletonRangedAttackExecutor.Profile.SKELETON
+        );
+        executor.onStart(fixture.skeleton);
+
+        assertTrue(executor.execute(fixture.skeleton));
+
+        verify(fixture.skeleton).setMotion(new Vector3d(0, -0.1, 0));
+        verify(fixture.skeleton, never()).setMoveTarget(any());
+    }
+
+    /**
+     * Keeps a target beyond the firing band so the Skeleton continues pursuing instead of holding a stationary firing stance.
+     * The retained target remains valid until it reaches the wider tracking limit.
+     */
+    @Test
+    void targetBeyondFiringRangeButWithinTrackingRangeIsPursued() {
+        var fixture = fixture(20.0, GameMode.SURVIVAL);
+        var executor = new SkeletonRangedAttackExecutor(
+                SkeletonRangedAttackExecutor.Profile.SKELETON
+        );
+        executor.onStart(fixture.skeleton);
+
+        assertTrue(executor.execute(fixture.skeleton));
+
+        verify(fixture.skeleton).setMoveTarget(any());
+    }
+
+    /**
      * Creates a close skeleton fixture with real target identity memory.
      */
     private static Fixture fixture(double targetX, GameMode mode) {
@@ -87,6 +148,7 @@ class SkeletonRangedAttackExecutorTest {
         when(skeleton.getMemoryStorage()).thenReturn(memory);
         when(skeleton.getBehaviorGroup()).thenReturn(mock(BehaviorGroup.class));
         when(skeleton.getLookTarget()).thenReturn(null);
+        when(skeleton.getMotion()).thenReturn(new Vector3d());
         when(memory.get(MemoryTypes.ATTACK_TARGET)).thenReturn(51L);
         when(dimension.getEntityManager()).thenReturn(manager);
         when(manager.getEntity(51L)).thenReturn(target);
@@ -96,12 +158,12 @@ class SkeletonRangedAttackExecutorTest {
         when(target.getEyeHeight()).thenReturn(1.62);
         when(target.getGameMode()).thenReturn(mode);
         when(target.attack(any())).thenReturn(true);
-        return new Fixture(skeleton, target);
+        return new Fixture(skeleton, target, memory);
     }
 
     /**
-     * Groups the skeleton and target under test.
+     * Groups the skeleton, target, and shared memories used by one combat test.
      */
-    private record Fixture(EntityIntelligent skeleton, EntityLiving target) {
+    private record Fixture(EntityIntelligent skeleton, EntityLiving target, MemoryStorage memory) {
     }
 }

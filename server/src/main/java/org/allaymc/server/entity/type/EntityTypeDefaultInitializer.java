@@ -1,6 +1,7 @@
 package org.allaymc.server.entity.type;
 
 import org.allaymc.api.entity.type.EntityTypes;
+import org.allaymc.server.entity.component.EntityBabyComponentImpl;
 import org.allaymc.server.entity.data.EntityId;
 import org.allaymc.server.entity.impl.EntityAreaEffectCloudImpl;
 import org.allaymc.server.entity.impl.EntityArmorStandImpl;
@@ -50,15 +51,19 @@ import org.allaymc.server.entity.impl.EntityZombieVillagerV2Impl;
 
 /**
  * {@code EntityTypeDefaultInitializer} fills entity-type references that specialized registration did not assign.
- * It installs reusable ambient AI compositions for generic land mobs before creating inert base-entity fallbacks.
+ * It installs reusable land and spatial AI compositions for supported unassigned types during registry startup,
+ * before inert base-entity fallbacks are registered.
  *
  * <p>
  * {@code EntityTypeRegistryPopulator} runs specialized initialization first, so these defaults must preserve every
  * reference that already has a species-specific implementation. Ambient land-mob defaults therefore check each
  * reference before assigning a component-backed type, and the remaining fallback entries retain their original
  * generic implementations. Each ambient type delegates health, movement, ticking, and orientation to standard
- * components while its profile supplies species-specific pacing; combat and special abilities remain owned by
- * specialized registrations rather than being guessed in this fallback layer.
+ * components while its profile supplies species-specific pacing. Spatial defaults use a 3D route finder with
+ * full-volume collision checks; only aerial types disable gravity, and aquatic types keep their water validation.
+ * Specialized profiles add known species behavior such as Bat resting, Ghast distance keeping, Phantom pursuit, and
+ * Guardian ranged attacks. Other combat or special abilities remain owned by specialized registrations rather than
+ * being guessed in this fallback layer.
  */
 public final class EntityTypeDefaultInitializer {
     /**
@@ -770,6 +775,7 @@ public final class EntityTypeDefaultInitializer {
             EntityTypes.VILLAGER_V2 = AllayEntityType
                             .builder(EntityVillagerV2Impl.class)
                             .vanillaEntity(EntityId.VILLAGER_V2)
+                            .addComponent(EntityBabyComponentImpl::new, EntityBabyComponentImpl.class)
                             .build();
         }
         if (EntityTypes.VINDICATOR == null) {
@@ -915,8 +921,9 @@ public final class EntityTypeDefaultInitializer {
     }
 
     /**
-     * Assigns bounded 3D ambient AI to generic aquatic and aerial mob references
-     * that specialized initialization did not already preserve.
+     * Assigns three-dimensional AI to aquatic and aerial mob references that
+     * specialized registration leaves unset. Each assignment preserves any
+     * existing type and selects only the species behavior supported here.
      */
     private static void initAmbientSpatialTypes() {
         if (EntityTypes.ALLAY == null) {
@@ -964,6 +971,7 @@ public final class EntityTypeDefaultInitializer {
         if (EntityTypes.GHAST == null) {
             EntityTypes.GHAST = AmbientLandMobTypeFactory.createSpatial(
                     EntityId.GHAST, AmbientLandMobTypeFactory.SpatialDomain.AERIAL,
+                    AmbientLandMobTypeFactory.SpatialProfile.GHAST,
                     10, 0.08f, 14, 7, 160);
         }
         if (EntityTypes.GLOW_SQUID == null) {
@@ -991,6 +999,9 @@ public final class EntityTypeDefaultInitializer {
             EntityTypes.PARROT = AmbientLandMobTypeFactory.createSpatial(
                     EntityId.PARROT, AmbientLandMobTypeFactory.SpatialDomain.AERIAL,
                     6, 0.11f, 8, 4, 100);
+        }
+        if (EntityTypes.PHANTOM == null) {
+            EntityTypes.PHANTOM = AmbientLandMobTypeFactory.createPhantom();
         }
         if (EntityTypes.PUFFERFISH == null) {
             EntityTypes.PUFFERFISH = AmbientLandMobTypeFactory.createSpatial(

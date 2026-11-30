@@ -152,11 +152,43 @@ public final class MemoryTypes {
     public static final MemoryType<Boolean> GOAT_RAM_ATTACKING =
             new MemoryType<>(new Identifier("minecraft:goat_ram_attacking"), () -> false);
 
+    // Iron Golem attack memory preserves the visible windup and cooldown across behavior activations.
+    /**
+     * Whether an Iron Golem is raising its arms during an attack windup; default {@code false}.
+     */
+    public static final MemoryType<Boolean> IRON_GOLEM_ATTACKING =
+            new MemoryType<>(new Identifier("minecraft:iron_golem_attacking"), () -> false);
+
+    /**
+     * Earliest entity tick when an Iron Golem may begin another attack; default {@code 0L}.
+     */
+    public static final MemoryType<Long> IRON_GOLEM_ATTACK_COOLDOWN_UNTIL =
+            new MemoryType<>(new Identifier("minecraft:iron_golem_attack_cooldown_until"), () -> 0L);
+
+    // Skeleton bow memory connects the server-side charge interval to Bedrock's held-item attack animation.
+    /**
+     * Whether a bow-using Skeleton is charging a shot; default {@code false}.
+     */
+    public static final MemoryType<Boolean> SKELETON_DRAWING_BOW =
+            new MemoryType<>(new Identifier("minecraft:skeleton_drawing_bow"), () -> false);
+
     /**
      * Whether a Fox is stalking selected prey before a pounce; default {@code false}.
      */
     public static final MemoryType<Boolean> FOX_STALKING =
             new MemoryType<>(new Identifier("minecraft:fox_stalking"), () -> false);
+
+    /**
+     * Whether a Fox is interested in prey during its synchronized preparation or pounce; default {@code false}.
+     */
+    public static final MemoryType<Boolean> FOX_INTERESTED =
+            new MemoryType<>(new Identifier("minecraft:fox_interested"), () -> false);
+
+    /**
+     * Runtime ID of the nearest edible dropped item selected when no prey is available; default {@code null}.
+     */
+    public static final MemoryType<Long> FOX_FOOD_TARGET =
+            new MemoryType<>(new Identifier("minecraft:fox_food_target"));
 
     /**
      * Runtime ID of an online tameable-animal owner; default {@code null}.
@@ -169,6 +201,12 @@ public final class MemoryTypes {
      */
     public static final MemoryType<Long> FEAR_TARGET =
             new MemoryType<>(new Identifier("minecraft:fear_target"));
+
+    /**
+     * Runtime ID of the nearest visible Villager target for Zombie-family AI; default {@code null}.
+     */
+    public static final MemoryType<Long> NEAREST_VILLAGER =
+            new MemoryType<>(new Identifier("minecraft:nearest_villager"));
 
     /**
      * Selected breeding spouse runtime ID; default {@code null}.

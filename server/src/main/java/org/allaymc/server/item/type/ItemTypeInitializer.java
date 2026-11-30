@@ -1467,16 +1467,14 @@ public final class ItemTypeInitializer {
     }
 
     /**
-     * Registers carved pumpkins with helmet-slot wearable capability and generic
-     * base state. The wearable constructor enables interaction-based equipment by
-     * default, so this composition can transfer the item into a player's helmet
-     * slot.
+     * Registers carved pumpkins as helmet wearables without consuming block-use events. Air use can equip one pumpkin
+     * as a helmet, while block use remains available to place the pumpkin or complete a golem structure.
      */
     public static void initCarvedPumpkin() {
         ItemTypes.CARVED_PUMPKIN = AllayItemType
                 .builder(ItemCarvedPumpkinStackImpl.class)
                 .vanillaItem(ItemId.CARVED_PUMPKIN)
-                .addComponent(new ItemWearableComponentImpl(ArmorType.HELMET))
+                .addComponent(new ItemWearableComponentImpl(ArmorType.HELMET, true, false))
                 .build();
     }
 

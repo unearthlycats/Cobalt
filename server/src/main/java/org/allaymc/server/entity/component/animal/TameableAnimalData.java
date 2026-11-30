@@ -1,6 +1,7 @@
 package org.allaymc.server.entity.component.animal;
 
 import org.allaymc.api.entity.Entity;
+import org.allaymc.api.entity.interfaces.EntityIntelligent;
 import org.allaymc.api.entity.interfaces.EntityPlayer;
 import org.allaymc.api.entity.type.EntityTypes;
 import org.allaymc.api.pdc.PersistentDataType;
@@ -8,6 +9,7 @@ import org.allaymc.api.utils.DyeColor;
 import org.allaymc.api.utils.identifier.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.joml.Vector3d;
 
 import java.util.UUID;
 
@@ -96,8 +98,15 @@ public final class TameableAnimalData {
      * Returns the stored sitting state, defaulting to {@code false}.
      */
     public static boolean isSitting(Entity entity) {
-        return isTameable(entity)
-                && entity.getPersistentDataContainer().getOrDefault(SITTING_KEY, PersistentDataType.BOOLEAN, false);
+        if (!isTameable(entity)) {
+            return false;
+        }
+        Boolean sitting = entity.getPersistentDataContainer().getOrDefault(
+                SITTING_KEY,
+                PersistentDataType.BOOLEAN,
+                false
+        );
+        return Boolean.TRUE.equals(sitting);
     }
 
     /**
@@ -140,13 +149,32 @@ public final class TameableAnimalData {
     }
 
     /**
-     * Stores the owner's requested sitting state for a supported tameable entity.
+     * Stores the owner's requested sitting state and immediately clears
+     * navigation, owner/attack memories, and horizontal motion for the same
+     * entity. Standing restores normal scheduler eligibility but does not
+     * replay a prior route; callers own whether a broadcast follows the state
+     * change.
+     *
+     * @param entity Wolf or Cat receiving the sitting command
+     * @param sitting whether the supported tameable entity should remain seated
+     * @throws IllegalArgumentException if the entity is neither a Wolf nor a Cat
      */
     public static void setSitting(Entity entity, boolean sitting) {
         if (!isTameable(entity)) {
             throw new IllegalArgumentException("Only Wolves and Cats can be commanded to sit");
         }
         entity.getPersistentDataContainer().set(SITTING_KEY, PersistentDataType.BOOLEAN, sitting);
+        if (entity instanceof EntityIntelligent animal) {
+            animal.setMoveTarget(null);
+            animal.setMoveDirectionStart(null);
+            animal.setMoveDirectionEnd(null);
+            animal.setShouldUpdateMoveDirection(false);
+            animal.setMotion(new Vector3d());
+            if (sitting) {
+                animal.getMemoryStorage().put(org.allaymc.api.entity.ai.memory.MemoryTypes.OWNER_TARGET, null);
+                animal.getMemoryStorage().put(org.allaymc.api.entity.ai.memory.MemoryTypes.ATTACK_TARGET, null);
+            }
+        }
     }
 
     /**

@@ -4,30 +4,28 @@ import org.allaymc.api.entity.ai.behavior.BehaviorExecutor;
 import org.allaymc.api.entity.ai.memory.MemoryTypes;
 import org.allaymc.api.entity.component.EntityUndeadComponent;
 import org.allaymc.api.entity.interfaces.EntityIntelligent;
+import org.allaymc.api.block.data.BlockTags;
 import org.allaymc.api.world.Dimension;
 import org.allaymc.server.entity.component.EntityUndeadComponentImpl;
 import org.joml.Vector3d;
 import org.joml.Vector3i;
 
 /**
- * {@code ZombieShelterSeekingExecutor} routes an undead entity away from
- * sunlight by selecting a nearby protected position and following the entity's
- * existing pathfinding route. It keeps one destination through route execution,
- * rather than producing a new target for every AI tick.
+ * {@code ZombieShelterSeekingExecutor} routes a burning, sunlight-exposed undead entity toward nearby water or shade.
+ * It keeps environmental shelter separate from combat targets and look targets, using the existing pathfinding route
+ * so a water cell guides movement instead of pulling the entity's gaze away from ordinary attention.
  *
  * <p>
- * Sunlight exposure uses the same direct-sky and brightness predicate as
- * undead ignition, while candidates additionally require safe, collision-free
- * standing space. The executor searches only when an eligible burning entity
- * starts the behavior and rechecks the world at intervals while moving.
+ * Sunlight exposure uses the same direct-sky and brightness predicate as undead ignition. Candidates must provide
+ * either water or protection from that predicate, and both require safe standing space for the undead's collision
+ * geometry. Search begins only while sunlight is a real ignition threat and the entity is burning; extinguishing or
+ * shielding the entity ends the behavior without disturbing the independent look controller.
  *
  * <p>
- * The behavior group retains responsibility for asynchronous A* routing and
- * route publication. The executor treats sustained failure to approach its
- * destination as unreachable, rejects that location temporarily, and applies
- * retry delays to prevent a failed route from repeatedly scanning the same
- * neighborhood. Shelter interrupts melee only when a protected destination
- * exists, so an unsuccessful search leaves lower-priority behavior available.
+ * The behavior group retains responsibility for asynchronous A* routing and route publication. The executor treats
+ * sustained failure to approach its destination as unreachable, rejects that location temporarily, and delays
+ * repeated searches. Shelter interrupts melee only after a reachable-looking candidate is found, so failed searches
+ * leave lower-priority behavior available and environmental destinations never replace hostile-entity selection.
  */
 public class ZombieShelterSeekingExecutor implements BehaviorExecutor {
 
@@ -106,16 +104,14 @@ public class ZombieShelterSeekingExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Installs the cached shelter as the route and look destination. The
-     * behavior group performs asynchronous pathfinding, while this executor
-     * retains the destination reference until it completes or fails.
+     * Installs the cached shelter as a movement destination without changing look or pitch state. The behavior group
+     * performs asynchronous pathfinding, while this executor retains the destination reference until it completes or
+     * fails; the independent look behavior can continue tracking players.
      */
     @Override
     public void onStart(EntityIntelligent entity) {
         entity.setMovementSpeed(SHELTER_MOVEMENT_SPEED);
-        entity.setPitchEnabled(true);
         EntityControlHelper.setRouteTarget(entity, shelterTarget);
-        EntityControlHelper.setLookTarget(entity, shelterTarget);
         bestDistanceSquared = entity.getLocation().distanceSquared(shelterTarget);
         stagnantTicks = 0;
         environmentCheckTicks = 0;
@@ -169,9 +165,8 @@ public class ZombieShelterSeekingExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Releases route and look memories and restores ordinary AI movement
-     * settings after completion. The previous speed and pitch settings are
-     * replaced by their normal behavior defaults rather than saved for restore.
+     * Releases only the shelter route and restores ordinary AI movement speed after completion. Look and pitch remain
+     * owned by the independent look controller rather than inheriting the environmental destination.
      */
     @Override
     public void onStop(EntityIntelligent entity) {
@@ -179,9 +174,8 @@ public class ZombieShelterSeekingExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Releases shelter movement when another higher-priority behavior
-     * interrupts this executor. The same cleanup removes its route and look
-     * memories and restores normal movement controls before the new action runs.
+     * Releases shelter movement when another higher-priority behavior interrupts this executor. The same cleanup
+     * removes its route and restores normal movement speed before the new action runs.
      */
     @Override
     public void onInterrupt(EntityIntelligent entity) {
@@ -189,13 +183,10 @@ public class ZombieShelterSeekingExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Finds the nearest supported position within the bounded horizontal
-     * radius that blocks sunlight exposure. Each candidate is checked against
-     * the shared undead exposure rule and this entity's collision geometry;
-     * rejected positions are skipped until the current threat ends or the
-     * bounded failure set is cleared. The distance comparison excludes
-     * farther candidates before their world queries, limiting checks once a
-     * closer protected position has been found.
+     * Finds the nearest safe position within the bounded radius that either contains water or blocks sunlight exposure.
+     * Water is accepted even under open sky because it extinguishes the entity; ordinary candidates must pass the
+     * shared undead exposure rule. Rejected positions are skipped until the threat ends or the bounded failure set is
+     * cleared, and farther candidates are excluded before their world queries once a closer refuge exists.
      */
     private Vector3d findNearestShelter(EntityIntelligent entity) {
         var dimension = entity.getDimension();
@@ -219,8 +210,7 @@ public class ZombieShelterSeekingExecutor implements BehaviorExecutor {
                     if (distanceSquared > radiusSquared ||
                         distanceSquared >= nearestDistanceSquared ||
                         isRejectedShelter(x, y, z) ||
-                        EntityUndeadComponentImpl.isSunlightExposed(dimension, x, y, z) ||
-                        !entity.canStandSafely(targetX, y, targetZ, dimension)) {
+                        !isShelterPosition(entity, dimension, x, y, z, targetX, y, targetZ)) {
                         continue;
                     }
 
@@ -257,17 +247,34 @@ public class ZombieShelterSeekingExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Returns whether a candidate still provides safe space and blocks the
-     * sunlight exposure rule. The candidate must remain valid while the
-     * asynchronous route is followed, or execution abandons it.
+     * Returns whether a candidate still provides safe space and either water or protection from direct sunlight. The
+     * candidate must remain valid while the asynchronous route is followed, or execution abandons it.
      */
     private boolean isValidShelter(EntityIntelligent entity, Vector3d shelter) {
         var dimension = entity.getDimension();
         int x = (int) Math.floor(shelter.x());
         int y = (int) Math.floor(shelter.y());
         int z = (int) Math.floor(shelter.z());
-        return !EntityUndeadComponentImpl.isSunlightExposed(dimension, x, y, z) &&
-               entity.canStandSafely(shelter.x(), shelter.y(), shelter.z(), dimension);
+        return isShelterPosition(entity, dimension, x, y, z, shelter.x(), shelter.y(), shelter.z());
+    }
+
+    /**
+     * Checks water or shade eligibility together with the entity's safe standing volume.
+     */
+    private boolean isShelterPosition(
+            EntityIntelligent entity,
+            Dimension dimension,
+            int x,
+            int y,
+            int z,
+            double targetX,
+            double targetY,
+            double targetZ
+    ) {
+        var state = dimension.getBlockState(x, y, z);
+        boolean isWater = state != null && state.getBlockType().hasBlockTag(BlockTags.WATER);
+        return (isWater || !EntityUndeadComponentImpl.isSunlightExposed(dimension, x, y, z))
+               && entity.canStandSafely(targetX, targetY, targetZ, dimension);
     }
 
     /**
@@ -301,14 +308,11 @@ public class ZombieShelterSeekingExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Removes movement memories and resets per-route progress state. Behavior
-     * completion and interruption use the same cleanup because neither should
-     * leave a stale shelter destination for the next selected action.
+     * Removes shelter movement and resets per-route progress state. Behavior completion and interruption use the same
+     * cleanup because neither should leave a stale environmental destination for the next selected action.
      */
     private void clearTargets(EntityIntelligent entity) {
         EntityControlHelper.removeRouteTarget(entity);
-        EntityControlHelper.removeLookTarget(entity);
-        entity.setPitchEnabled(false);
         entity.setMovementSpeed(MemoryTypes.MOVEMENT_SPEED.defaultData().get());
         shelterTarget = null;
         environmentCheckTicks = 0;

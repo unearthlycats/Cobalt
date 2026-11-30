@@ -8,10 +8,11 @@ import org.allaymc.server.component.ComponentProvider;
 import java.util.List;
 
 /**
- * {@code EntityBoggedIntelligentImpl} combines the typed Bogged contract with
- * Allay living, AI, physics, undead, and ranged-combat components.
+ * {@code EntityBoggedIntelligentImpl} combines the typed Bogged API with equipment-container delegation from the
+ * shared humanlike intelligent-mob implementation. Its blueprint supplies living, undead, physics, AI, head-yaw, and
+ * equipment components for spawn presentation and ranged behavior.
  */
-public class EntityBoggedIntelligentImpl extends EntityIntelligentMobImpl implements EntityBogged {
+public class EntityBoggedIntelligentImpl extends EntityHumanLikeIntelligentMobImpl implements EntityBogged {
 
     /**
      * Creates an unwired Bogged implementation for blueprint construction.

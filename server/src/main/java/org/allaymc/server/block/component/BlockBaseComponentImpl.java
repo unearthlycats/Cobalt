@@ -8,6 +8,7 @@ import org.allaymc.api.block.dto.Block;
 import org.allaymc.api.block.dto.PlayerInteractInfo;
 import org.allaymc.api.block.type.BlockState;
 import org.allaymc.api.block.type.BlockType;
+import org.allaymc.api.block.type.BlockTypes;
 import org.allaymc.api.container.ContainerTypes;
 import org.allaymc.api.entity.Entity;
 import org.allaymc.api.entity.component.EntityContainerHolderComponent;
@@ -15,6 +16,7 @@ import org.allaymc.api.entity.component.EntityPhysicsComponent;
 import org.allaymc.api.entity.effect.EffectTypes;
 import org.allaymc.api.entity.interfaces.EntityLiving;
 import org.allaymc.api.entity.interfaces.EntityPlayer;
+import org.allaymc.api.eventbus.event.player.PlayerInteractEvent;
 import org.allaymc.api.item.ItemStack;
 import org.allaymc.api.item.enchantment.EnchantmentTypes;
 import org.allaymc.api.math.MathUtils;
@@ -37,6 +39,8 @@ import static org.allaymc.api.item.ItemHelper.isSword;
  * and mining calculations. Placement processes registered property handlers before
  * writing the state, while lifecycle callbacks expose the same context to companion
  * components through internal block events.
+ * Physical-trigger subclasses share a player interaction gate that dispatches
+ * before activation and resends the unchanged block state when a listener cancels.
  *
  * <p>
  * Mining speed combines block hardness, tool suitability, enchantments, entity
@@ -70,6 +74,40 @@ public class BlockBaseComponentImpl implements BlockBaseComponent {
      */
     public BlockBaseComponentImpl(BlockType<? extends BlockBehavior> blockType) {
         this.blockType = blockType;
+    }
+
+    /**
+     * Dispatches the unified physical-interaction gate before a player trigger
+     * proceeds. Non-player entities bypass the player event; cancellation resends
+     * the unchanged block state to an attached controller.
+     */
+    protected boolean allowPlayerPhysicalInteraction(Block block, Entity entity) {
+        if (!(entity instanceof EntityPlayer player)) {
+            return true;
+        }
+
+        var event = new PlayerInteractEvent(
+                player,
+                PlayerInteractEvent.Action.PHYSICAL,
+                player.getItemInHand(),
+                block,
+                null,
+                null
+        );
+        if (event.call()) {
+            return true;
+        }
+
+        var controller = player.getController();
+        if (controller != null) {
+            // Restore both current layers before returning so client prediction cannot
+            // leave a cancelled trigger visibly active.
+            var position = block.getPosition();
+            var dimension = block.getDimension();
+            controller.viewBlockUpdate(position, 0, dimension.getBlockState(position, 0));
+            controller.viewBlockUpdate(position, 1, dimension.getBlockState(position, 1));
+        }
+        return false;
     }
 
     /**
@@ -262,13 +300,18 @@ public class BlockBaseComponentImpl implements BlockBaseComponent {
     }
 
     /**
-     * Dispatches the incoming block's postplacement hook to companion components.
-     * {@code oldBlock} retains the outgoing block snapshot, and {@code placementInfo}
-     * may be {@code null} for writes without player context.
+     * Dispatches the postplacement hook before checking a newly placed carved or lit pumpkin for golem structures.
+     * Both creation helpers validate their complete patterns before consuming blocks, and {@code placementInfo} may
+     * be {@code null} for writes without player context.
      */
     @Override
     public void afterPlaced(Block oldBlock, BlockState newBlockState, PlayerInteractInfo placementInfo) {
         manager.callEvent(new CBlockAfterPlacedEvent(oldBlock, newBlockState, placementInfo));
+        if (newBlockState.getBlockType() == BlockTypes.CARVED_PUMPKIN
+                || newBlockState.getBlockType() == BlockTypes.LIT_PUMPKIN) {
+            SnowGolemCreationHelper.tryCreate(oldBlock);
+            IronGolemCreationHelper.tryCreate(oldBlock);
+        }
     }
 
     /**

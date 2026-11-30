@@ -22,7 +22,8 @@ import java.util.SplittableRandom;
  * or another nearby living entity. A runtime-ID-seeded random stream gives each executor an independent schedule and
  * attention choice. Player observations reuse nearest-player memory and keep following the selected player's current
  * position during a glance; other living targets come from the physics engine's spatial AABB index, avoiding a scan of
- * all entities in the dimension. Missing targets fall back to a short random yaw and pitch offset.
+ * all entities in the dimension. Missing targets fall back to a short random look direction, with optional
+ * horizontal-only glances for registrations whose body pitch must remain neutral.
  * Existing look targets remain authoritative, and this executor clears a target only while its own target reference
  * still occupies memory.
  *
@@ -90,6 +91,11 @@ public final class PassiveAnimalIdleLookExecutor implements BehaviorExecutor {
     private final Profile profile;
 
     /**
+     * Whether random fallback glances keep the target at eye height.
+     */
+    private final boolean horizontalOnly;
+
+    /**
      * {@code random} belongs to this entity's executor and is seeded lazily from its runtime ID.
      */
     private SplittableRandom random;
@@ -101,12 +107,26 @@ public final class PassiveAnimalIdleLookExecutor implements BehaviorExecutor {
     private boolean trackingPlayer; // whether the active target follows a player instead of a fixed point
 
     /**
-     * Creates an idle-look executor using the supplied species profile.
+     * Creates an idle-look executor using the supplied species profile and its ordinary three-dimensional fallback.
+     * Animal registrations that require horizontal-only idle glances should use the overload with
+     * {@code horizontalOnly} enabled.
      *
      * @throws NullPointerException if {@code profile} is {@code null}
      */
     public PassiveAnimalIdleLookExecutor(Profile profile) {
+        this(profile, false);
+    }
+
+    /**
+     * Creates an idle-look executor using the supplied species profile and fallback direction policy.
+     * Horizontal-only mode keeps random look targets at eye height; player and entity observations still use their
+     * actual eye positions, leaving body-pitch policy to the configured look controller.
+     *
+     * @throws NullPointerException if {@code profile} is {@code null}
+     */
+    public PassiveAnimalIdleLookExecutor(Profile profile, boolean horizontalOnly) {
         this.profile = java.util.Objects.requireNonNull(profile, "profile");
+        this.horizontalOnly = horizontalOnly;
     }
 
     /**
@@ -342,12 +362,13 @@ public final class PassiveAnimalIdleLookExecutor implements BehaviorExecutor {
     /**
      * Creates a short point in a randomized direction relative to the animal's current body yaw.
      * The bounded offsets keep idle glances near the forward hemisphere instead of commanding repeated full turns.
+     * Horizontal-only mode fixes the point at eye height so controllers consuming target elevation cannot tilt the body.
      */
     private Vector3d randomLookTarget(EntityIntelligent entity) {
         var random = randomFor(entity);
         var location = entity.getLocation();
         double yaw = location.yaw() + random.nextDouble(-65.0, 65.0);
-        double pitch = random.nextDouble(-8.0, 8.0);
+        double pitch = horizontalOnly ? 0.0 : random.nextDouble(-8.0, 8.0);
         var direction = MathUtils.getDirectionVector(yaw, pitch);
         return new Vector3d(
                 location.x() + direction.x() * RANDOM_LOOK_DISTANCE,

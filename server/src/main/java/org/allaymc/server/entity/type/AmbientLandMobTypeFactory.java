@@ -3,6 +3,7 @@ package org.allaymc.server.entity.type;
 import org.allaymc.api.entity.Entity;
 import org.allaymc.api.entity.ai.behavior.BehaviorControl;
 import org.allaymc.api.entity.ai.memory.MemoryTypes;
+import org.allaymc.api.entity.interfaces.EntityPhantom;
 import org.allaymc.api.entity.type.EntityType;
 import org.allaymc.server.entity.ai.behavior.BehaviorImpl;
 import org.allaymc.server.entity.ai.behaviorgroup.BehaviorGroupImpl;
@@ -20,9 +21,12 @@ import org.allaymc.server.entity.ai.executor.FollowEntityExecutor;
 import org.allaymc.server.entity.ai.executor.FoxPounceExecutor;
 import org.allaymc.server.entity.ai.executor.GoatRamExecutor;
 import org.allaymc.server.entity.ai.executor.GuardianLaserExecutor;
+import org.allaymc.server.entity.ai.executor.IronGolemMeleeAttackExecutor;
 import org.allaymc.server.entity.ai.executor.MeleeAttackExecutor;
 import org.allaymc.server.entity.ai.executor.PassiveAnimalIdleLookExecutor;
 import org.allaymc.server.entity.ai.executor.SpatialRandomRoamExecutor;
+import org.allaymc.server.entity.ai.executor.SnowGolemCombatExecutor;
+import org.allaymc.server.entity.ai.executor.SnowGolemTrailExecutor;
 import org.allaymc.server.entity.ai.executor.TameableOwnerFollowExecutor;
 import org.allaymc.server.entity.ai.route.finder.FlatAStarRouteFinder;
 import org.allaymc.server.entity.ai.route.finder.SpaceAStarRouteFinder;
@@ -40,20 +44,27 @@ import org.allaymc.server.entity.ai.sensor.OcelotPlayerAvoidanceSensor;
 import org.allaymc.server.entity.ai.sensor.TameableOwnerSensor;
 import org.allaymc.server.entity.ai.sensor.WolfTargetSensor;
 import org.allaymc.server.entity.ai.sensor.WolfTemptationSensor;
+import org.allaymc.server.entity.ai.sensor.NearestHostileLivingSensor;
 import org.allaymc.server.entity.component.EntityAIComponentImpl;
+import org.allaymc.server.entity.component.EntityBabyComponentImpl;
 import org.allaymc.server.entity.component.EntityHeadYawComponentImpl;
 import org.allaymc.server.entity.component.EntityLivingComponentImpl;
+import org.allaymc.server.entity.component.AquaticLivingComponentImpl;
 import org.allaymc.server.entity.component.EntityParallelTickComponentImpl;
 import org.allaymc.server.entity.component.EntityPhysicsComponentImpl;
+import org.allaymc.server.entity.component.FlyingEntityPhysicsComponentImpl;
+import org.allaymc.server.entity.component.FoxPouncePhysicsComponentImpl;
+import org.allaymc.server.entity.component.animal.TameableAnimalData;
 import org.allaymc.server.entity.data.EntityId;
 import org.allaymc.server.entity.impl.EntityIntelligentMobImpl;
+import org.allaymc.server.entity.impl.EntityPhantomIntelligentImpl;
 
 import java.util.Objects;
 
 /**
- * {@code AmbientLandMobTypeFactory} composes intelligent land-mob defaults from existing living, physics, AI, and
- * rotation components. It supplies species-tuned ground roaming and ambient attention, plus dedicated behavior groups
- * for the supported mobs whose sensing or actions have been implemented.
+ * {@code AmbientLandMobTypeFactory} composes intelligent entity defaults from existing living, physics, AI, and
+ * rotation components. It supplies species-tuned ground and spatial roaming, plus dedicated behavior groups for
+ * supported mobs whose sensing or actions have been implemented.
  *
  * <p>
  * Default entity references for many land mobs otherwise resolve to a base entity without health, movement, or an AI
@@ -61,14 +72,19 @@ import java.util.Objects;
  * own tuning profile; the behavior group is created by the AI provider for every entity instance, so memories,
  * executors, routes, and random schedules are never shared. The existing walking evaluator remains responsible for
  * terrain validation, while the route finder and controllers retain their ordinary ownership of path following and
- * orientation.
- *
- * <p>
- * Profiles separate movement speed, trip radius, rest frequency, and look schedule. Endermen, Creepers, foxes, goats,
- * Wolves, and Cats add their own sensors and higher-priority executors; the other profiles receive ambient roaming and
- * observation only. This distinction prevents a generic movement baseline from implying unsupported combat, work,
- * or species abilities. Water-avoiding destinations keep this factory within the ground-navigation domain, while
- * typed mob registrations that cannot use {@code EntityIntelligentMobImpl} remain outside its generic entity type.
+ * orientation. Profiles separate movement speed, trip radius, rest frequency, and look schedule. Endermen, Creepers,
+ * foxes, goats, Wolves, Cats, Ocelots, and golems add dedicated sensors and
+ * higher-priority executors; the other profiles receive ambient roaming and
+ * observation only. Cat temptation requires raw fish and uses nearby movement
+ * cues for fear, while Iron and Snow Golems keep their melee, projectile, and
+ * trail behavior distinct from the shared baseline. This distinction prevents
+ * generic movement from implying unsupported combat, work, or species
+ * abilities. Water-avoiding destinations keep ground registrations within
+ * their navigation domain. Spatial profiles use a full-volume 3D route finder and
+ * gravity-free physics only for aerial entities; aquatic entities retain buoyancy and water validation. Bats add
+ * ceiling rest, Ghasts maintain distance from targets, Phantoms pursue targets, and Guardians retain distinct ranged
+ * attacks. Typed registrations that cannot use {@code EntityIntelligentMobImpl} remain outside the generic entity
+ * type, with the Phantom using a typed intelligent implementation for the same spatial components.
  */
 public final class AmbientLandMobTypeFactory {
 
@@ -80,7 +96,7 @@ public final class AmbientLandMobTypeFactory {
         ARMADILLO(12, 0.075f, 6, 140, 18, PassiveAnimalIdleLookExecutor.Profile.SHEEP),
         /** Cats combine short roaming with owner following and Creeper avoidance. */
         CAT(10, 0.11f, 8, 75, 28, PassiveAnimalIdleLookExecutor.Profile.PIG),
-        /** Foxes hunt nearby chickens and rabbits with bounded pounces. */
+        /** Foxes hunt supported animals and forage dropped food when prey is absent. */
         FOX(10, 0.12f, 9, 80, 30, PassiveAnimalIdleLookExecutor.Profile.CHICKEN),
         /** Mooshrooms use relaxed grazing-animal pacing and long rests. */
         MOOSHROOM(10, 0.09f, 7, 130, 20, PassiveAnimalIdleLookExecutor.Profile.COW),
@@ -160,6 +176,17 @@ public final class AmbientLandMobTypeFactory {
             this.bodyTurnDegrees = bodyTurnDegrees;
             this.lookProfile = lookProfile;
         }
+
+        /**
+         * Returns whether this species restores baby scale from persisted NBT.
+         */
+        private boolean supportsBabyVariant() {
+            return switch (this) {
+                case ARMADILLO, CAT, FOX, GOAT, HOGLIN, MOOSHROOM, OCELOT, PANDA,
+                     PIGLIN, POLAR_BEAR, RABBIT, SNIFFER, VILLAGER, WOLF -> true;
+                default -> false;
+            };
+        }
     }
     /**
      * {@code SpatialDomain} distinguishes navigation validity for water-borne
@@ -176,7 +203,9 @@ public final class AmbientLandMobTypeFactory {
     /**
      * {@code SpatialProfile} selects species-specific combat composition for
      * 3D entity registrations. PASSIVE keeps generic roaming, while GUARDIAN
-     * and ELDER_GUARDIAN add ranged aquatic laser behavior.
+     * and ELDER_GUARDIAN add ranged aquatic laser behavior. BAT rests, GHAST
+     * keeps distance from targets, and PHANTOM pursues targets in three
+     * dimensions.
      */
     public enum SpatialProfile {
         /** Generic 3D roaming without a species-specific combat profile. */
@@ -186,26 +215,44 @@ public final class AmbientLandMobTypeFactory {
         /** Elder Guardian targeting with a stronger charged laser profile. */
         ELDER_GUARDIAN,
         /** Bat ceiling-rest and nearby-player wake behavior. */
-        BAT
+        BAT,
+        /** Ghast target following maintains a distant aerial combat position. */
+        GHAST,
+        /** Phantom target pursuit uses the 3D route and melee behavior. */
+        PHANTOM
     }
 
     /**
      * Creates a default entity type with fresh living, movement, rotation, and AI components.
      * The supplied profile controls the entity's configured health, wandering pace, idle schedule, and body-turn bound;
-     * its behavior group is constructed separately for every entity created by the returned type.
+     * Foxes additionally receive pounce-aware landing physics and horizontal-only look control. Baby-capable profiles
+     * retain baby scale from NBT before spawn. Mutable components and behavior groups are constructed separately for
+     * every entity created by the returned type.
      *
      * @throws NullPointerException if {@code entityId} or {@code profile} is {@code null}
      */
     public static EntityType<Entity> create(EntityId entityId, Profile profile) {
         Objects.requireNonNull(entityId, "entityId");
         Objects.requireNonNull(profile, "profile");
-        return AllayEntityType.builder(EntityIntelligentMobImpl.class)
-                .vanillaEntity(entityId)
+        var builder = AllayEntityType.builder(EntityIntelligentMobImpl.class)
+                .vanillaEntity(entityId);
+        if (profile.supportsBabyVariant()) {
+            builder.addComponent(EntityBabyComponentImpl::new, EntityBabyComponentImpl.class);
+        }
+        return builder
                 .addComponent(
                         () -> new EntityLivingComponentImpl(profile.maxHealth, profile.maxHealth),
                         EntityLivingComponentImpl.class
                 )
-                .addComponent(EntityPhysicsComponentImpl::new, EntityPhysicsComponentImpl.class)
+                .addComponent(() -> {
+                    EntityPhysicsComponentImpl physics = profile == Profile.FOX
+                            ? new FoxPouncePhysicsComponentImpl()
+                            : new EntityPhysicsComponentImpl();
+                    if (profile == Profile.IRON_GOLEM) {
+                        physics.setKnockbackResistance(1.0f);
+                    }
+                    return physics;
+                }, EntityPhysicsComponentImpl.class)
                 .addComponent(EntityHeadYawComponentImpl::new, EntityHeadYawComponentImpl.class)
                 .addComponent(EntityParallelTickComponentImpl::new, EntityParallelTickComponentImpl.class)
                 .addComponent(() -> new EntityAIComponentImpl(createBehaviorGroup(profile)), EntityAIComponentImpl.class)
@@ -251,9 +298,9 @@ public final class AmbientLandMobTypeFactory {
 
     /**
      * Creates a spatial intelligent entity type with an optional species
-     * combat profile. This overload preserves the generic 3D factory contract
-     * while allowing Guardian and Elder Guardian to add a laser without
-     * introducing a separate entity-framework registration path.
+     * behavior profile. Guardian types add their laser, while Ghasts and
+     * Phantoms select target movement appropriate to their aerial combat role.
+     * All profiles retain the same 3D physics and route framework.
      *
      * @param entityId vanilla identifier
      * @param domain aquatic or aerial navigation evaluator
@@ -287,10 +334,15 @@ public final class AmbientLandMobTypeFactory {
         return AllayEntityType.builder(EntityIntelligentMobImpl.class)
                 .vanillaEntity(entityId)
                 .addComponent(
-                        () -> new EntityLivingComponentImpl(maxHealth, maxHealth),
+                        () -> domain == SpatialDomain.AQUATIC
+                                ? new AquaticLivingComponentImpl(maxHealth)
+                                : new EntityLivingComponentImpl(maxHealth, maxHealth),
                         EntityLivingComponentImpl.class
                 )
-                .addComponent(EntityPhysicsComponentImpl::new, EntityPhysicsComponentImpl.class)
+                .addComponent(() -> domain == SpatialDomain.AERIAL
+                                ? new FlyingEntityPhysicsComponentImpl()
+                                : new EntityPhysicsComponentImpl(),
+                        EntityPhysicsComponentImpl.class)
                 .addComponent(EntityHeadYawComponentImpl::new, EntityHeadYawComponentImpl.class)
                 .addComponent(EntityParallelTickComponentImpl::new, EntityParallelTickComponentImpl.class)
                 .addComponent(() -> new EntityAIComponentImpl(
@@ -300,8 +352,31 @@ public final class AmbientLandMobTypeFactory {
     }
 
     /**
-     * Creates one spatial behavior group with a passive look, 3D roaming,
-     * bounded spatial motion, and the selected cell evaluator.
+     * Creates the typed Phantom with gravity-free movement and its aerial
+     * pursuit behavior. The concrete implementation also satisfies the
+     * intelligent contract required by the shared 3D route and controller
+     * systems without changing the public Phantom interface.
+     *
+     * @return a fresh component-backed Phantom type
+     */
+    public static EntityType<EntityPhantom> createPhantom() {
+        return AllayEntityType.builder(EntityPhantomIntelligentImpl.class)
+                .vanillaEntity(EntityId.PHANTOM)
+                .addComponent(() -> new EntityLivingComponentImpl(20, 20), EntityLivingComponentImpl.class)
+                .addComponent(FlyingEntityPhysicsComponentImpl::new, EntityPhysicsComponentImpl.class)
+                .addComponent(EntityHeadYawComponentImpl::new, EntityHeadYawComponentImpl.class)
+                .addComponent(EntityParallelTickComponentImpl::new, EntityParallelTickComponentImpl.class)
+                .addComponent(() -> new EntityAIComponentImpl(createSpatialBehaviorGroup(
+                        SpatialDomain.AERIAL, SpatialProfile.PHANTOM, 0.13f, 18, 8, 140
+                )), EntityAIComponentImpl.class)
+                .build();
+    }
+
+    /**
+     * Creates one spatial behavior group with passive observation, 3D roaming,
+     * bounded movement, and the selected cell evaluator. Target profiles add
+     * their own sensing and movement, while the roaming behavior remains the
+     * lower-priority fallback when no species target is available.
      *
      * @param domain aquatic or aerial route validation domain
      * @param speed spatial movement speed
@@ -353,6 +428,29 @@ public final class AmbientLandMobTypeFactory {
                             .evaluator(entity -> true)
                             .priority(1)
                             .build());
+        } else if (profile == SpatialProfile.GHAST) {
+            builder.sensor(new NearestCombatPlayerSensor(32, 10))
+                    .behavior(BehaviorImpl.builder()
+                            .executor(new FollowEntityExecutor(
+                                    MemoryTypes.ATTACK_TARGET,
+                                    speed,
+                                    32 * 32,
+                                    14 * 14
+                            ))
+                            .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET) != null)
+                            .priority(3)
+                            .controls(BehaviorControl.MOVE, BehaviorControl.LOOK, BehaviorControl.TARGET)
+                            .build());
+        } else if (profile == SpatialProfile.PHANTOM) {
+            builder.sensor(new NearestCombatPlayerSensor(32, 10))
+                    .behavior(BehaviorImpl.builder()
+                            .executor(new MeleeAttackExecutor(
+                                    MemoryTypes.ATTACK_TARGET, speed, 32, true, 20, 3.5, false
+                            ))
+                            .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET) != null)
+                            .priority(3)
+                            .controls(BehaviorControl.MOVE, BehaviorControl.LOOK, BehaviorControl.TARGET)
+                            .build());
         }
         if (domain == SpatialDomain.AQUATIC) {
             builder.routeFinder(new SpaceAStarRouteFinder(new AquaticPosEvaluator()));
@@ -369,17 +467,20 @@ public final class AmbientLandMobTypeFactory {
     /**
      * Creates a behavior group using the profile's route, look, and species-specific registrations.
      * The nearest-player sensor refreshes passive observations every twenty group ticks, while dedicated sensors add
-     * only the target memories required by the selected profile. Special behaviors outrank ambient roaming; the route
-     * evaluator continues to reject unsupported ground positions, and the existing controllers alone apply motion
-     * and orientation. Endermen publish anger metadata through a control-free core behavior; untamed Cats approach
-     * visible cod- or salmon-holding players and synchronize temptation state only when that target changes. Each
+     * only the target memories required by the selected profile. Fox prey and food memories activate one shared
+     * behavior, so combat takes precedence over foraging without a second movement owner. Fox idle glances remain
+     * horizontal, and its look controller never converts target elevation into body pitch; independent head yaw still
+     * follows targets. Special behaviors outrank ambient roaming; the route evaluator continues to reject unsupported
+     * ground positions, and the existing controllers alone apply motion and orientation. Endermen publish anger metadata through a control-free core
+     * behavior; untamed Cats approach visible cod- or salmon-holding players and synchronize temptation state only
+     * when that target changes. Each
      * entity receives its own group and state, preventing scheduler, random, route, or memory sharing between mobs.
      */
     private static BehaviorGroupImpl createBehaviorGroup(Profile profile) {
         var builder = BehaviorGroupImpl.builder()
                 .sensor(new NearestPlayerSensor(8, 0, 20))
                 .coreBehavior(BehaviorImpl.builder()
-                        .executor(new PassiveAnimalIdleLookExecutor(profile.lookProfile))
+                        .executor(new PassiveAnimalIdleLookExecutor(profile.lookProfile, profile == Profile.FOX))
                         .evaluator(entity -> true)
                         .controls(BehaviorControl.LOOK)
                         .build())
@@ -388,7 +489,9 @@ public final class AmbientLandMobTypeFactory {
                                 profile.movementSpeed, profile.roamRange, profile.restFrequency,
                                 false, -1, true, 10
                         ))
-                        .evaluator(entity -> true)
+                        .evaluator(entity -> profile != Profile.WOLF
+                                && profile != Profile.CAT
+                                || !TameableAnimalData.isSitting(entity))
                         .priority(1)
                         .controls(BehaviorControl.MOVE)
                         .build());
@@ -405,7 +508,7 @@ public final class AmbientLandMobTypeFactory {
                             .evaluator(entity -> true)
                             .build())
                     .behavior(BehaviorImpl.builder()
-                            .executor(new MeleeAttackExecutor(MemoryTypes.ATTACK_TARGET, 0.30f, 48, true, 20))
+                            .executor(new MeleeAttackExecutor(MemoryTypes.ATTACK_TARGET, 0.30f, 64, true, 20))
                             .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET) != null)
                             .priority(2)
                             .controls(BehaviorControl.MOVE, BehaviorControl.LOOK, BehaviorControl.TARGET)
@@ -429,7 +532,8 @@ public final class AmbientLandMobTypeFactory {
             builder.sensor(new FoxPreySensor())
                     .behavior(BehaviorImpl.builder()
                             .executor(new FoxPounceExecutor())
-                            .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET) != null)
+                            .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET) != null
+                                    || entity.getMemoryStorage().get(MemoryTypes.FOX_FOOD_TARGET) != null)
                             .priority(2)
                             .controls(
                                     BehaviorControl.MOVE, BehaviorControl.LOOK,
@@ -482,14 +586,21 @@ public final class AmbientLandMobTypeFactory {
         if (profile == Profile.CAT) {
             builder.sensor(new CatTemptationSensor())
                     .behavior(BehaviorImpl.builder()
+                            .executor(new FleeFromEntityExecutor())
+                            .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.FEAR_TARGET) != null)
+                            .priority(4)
+                            .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
+                            .build())
+                    .behavior(BehaviorImpl.builder()
                             .executor(new FollowEntityExecutor(
                                     MemoryTypes.NEAREST_FEEDING_PLAYER,
-                                    0.16f,
+                                    0.06f,
                                     256,
                                     2.25
                             ))
                             .evaluator(entity -> entity.getMemoryStorage()
-                                    .get(MemoryTypes.NEAREST_FEEDING_PLAYER) != null)
+                                    .get(MemoryTypes.NEAREST_FEEDING_PLAYER) != null
+                                    && entity.getMemoryStorage().get(MemoryTypes.FEAR_TARGET) == null)
                             .priority(3)
                             .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
                             .build());
@@ -501,11 +612,48 @@ public final class AmbientLandMobTypeFactory {
                             .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.FEAR_TARGET) != null)
                             .priority(3)
                             .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
+                            .build())
+                    .behavior(BehaviorImpl.builder()
+                            .executor(new FollowEntityExecutor(
+                                    MemoryTypes.NEAREST_FEEDING_PLAYER,
+                                    0.12f,
+                                    256,
+                                    2.25
+                            ))
+                            .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.FEAR_TARGET) == null
+                                    && entity.getMemoryStorage().get(MemoryTypes.NEAREST_FEEDING_PLAYER) != null)
+                            .priority(2)
+                            .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
+                            .build());
+        }
+        if (profile == Profile.IRON_GOLEM) {
+            builder.sensor(new NearestHostileLivingSensor(24, 10))
+                    .behavior(BehaviorImpl.builder()
+                            .executor(new IronGolemMeleeAttackExecutor())
+                            .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET) != null)
+                            .priority(3)
+                            .controls(BehaviorControl.MOVE, BehaviorControl.LOOK, BehaviorControl.TARGET)
+                            .build());
+        }
+        if (profile == Profile.SNOW_GOLEM) {
+            builder.sensor(new NearestHostileLivingSensor(16, 10))
+                    .coreBehavior(BehaviorImpl.builder()
+                            .executor(new SnowGolemTrailExecutor())
+                            .evaluator(entity -> true)
+                            .controls()
+                            .build())
+                    .behavior(BehaviorImpl.builder()
+                            .executor(new SnowGolemCombatExecutor())
+                            .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET) != null)
+                            .priority(3)
+                            .controls(BehaviorControl.MOVE, BehaviorControl.LOOK, BehaviorControl.TARGET)
                             .build());
         }
         return builder
                 .controller(new WalkController(0.025, profile.bodyTurnDegrees))
-                .controller(new LookController(true, true, profile.bodyTurnDegrees))
+                .controller(new LookController(
+                        true, true, profile.bodyTurnDegrees, profile != Profile.FOX
+                ))
                 .controller(new FluctuateController())
                 .routeFinder(new FlatAStarRouteFinder(new WalkingPosEvaluator()))
                 .build();

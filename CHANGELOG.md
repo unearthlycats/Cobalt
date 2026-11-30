@@ -14,6 +14,8 @@ Unless otherwise specified, any version comparison below is the comparison of th
 
 ### Added
 
+- (API) Added `DamageContainer#setCriticalEligible(boolean)` to opt an attack out of
+  physics-derived critical scaling.
 - (API) Added `BehaviorControl` claims for movement, look, target, and jump ownership, with explicit empty-claim
   arbitration and priority-based interruption of conflicting AI behaviors.
 - (API) Added `FormViewer.updateForm(Form)`, which redraws a form the viewer has open by sending it again with its
@@ -26,6 +28,7 @@ Unless otherwise specified, any version comparison below is the comparison of th
 - Added support for MCBE 1.26.45 and 1.26.50.
 - Added support for NetEase protocol v860 (Minecraft 1.21.124).
 - Updated the vanilla feature baseline to MCBE 1.26.50.
+- Added bundled Fox stalking and physics-synchronized pounce animations; resource-pack acceptance is required by default.
 - Introduced new multi version architecture (mvv2).
 
 ### Changed
@@ -40,6 +43,12 @@ Unless otherwise specified, any version comparison below is the comparison of th
 
 - AI behavior start, execution, stop, and interruption failures no longer leave scheduler controls permanently held;
   cleanup errors remain visible alongside the original failure.
+- Flying mobs now use gravity-free physics and full-volume 3D route checks; steering accelerates, brakes, and yields to
+  sourced knockback. Ghasts keep distance from targets, and Phantoms pursue them in 3D.
+- Entity collision boxes now use packaged species dimensions, with baby scale restored from NBT before spawn, including
+  baby villagers.
+- Fox prey acquisition and stalking now use a six-block radius, close prey enters melee, and pounce travel accounts
+  for physics and target bounds; stalking no longer applies pounce head tilt or vertical body bob.
 - Tipped arrow with infinity now can be picked up.
 - Stairs now form and refresh inner and outer corners when placed or when neighboring blocks change.
 - 1.26.50+ clients get the jigsaw structure data they require before `StartGamePacket`, sent with empty rules like

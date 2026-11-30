@@ -79,8 +79,8 @@ public class BlockPressurePlateBaseComponentImpl extends BlockBaseComponentImpl 
 
     /**
      * Evaluates an inactive plate when an entity enters its shape. A nonzero calculated
-     * signal activates the plate, while an already active plate leaves changes to its
-     * scheduled entity rechecks.
+     * signal activates the plate only after the unified player interaction event accepts
+     * the physical trigger; active plates leave changes to scheduled entity rechecks.
      */
     @Override
     public void onEntityInside(Block block, Entity entity) {
@@ -88,6 +88,9 @@ public class BlockPressurePlateBaseComponentImpl extends BlockBaseComponentImpl 
         if (currentSignal == 0) {
             int newSignal = calculateSignal(block);
             if (newSignal > 0) {
+                if (!allowPlayerPhysicalInteraction(block, entity)) {
+                    return;
+                }
                 updateSignal(block, newSignal);
             }
         }

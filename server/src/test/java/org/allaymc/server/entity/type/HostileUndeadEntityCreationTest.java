@@ -7,6 +7,8 @@ import org.allaymc.server.entity.ai.behavior.BehaviorImpl;
 import org.allaymc.server.entity.ai.controller.LookController;
 import org.allaymc.server.entity.ai.executor.ZombieIdleLookExecutor;
 import org.allaymc.server.entity.ai.executor.ZombieShelterSeekingExecutor;
+import org.allaymc.server.entity.ai.executor.MeleeAttackExecutor;
+import org.allaymc.server.entity.ai.sensor.NearestVillagerSensor;
 import org.allaymc.testutils.AllayTestExtension;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -82,5 +84,22 @@ class HostileUndeadEntityCreationTest {
         assertEquals(1, zombie.getBehaviorGroup().getControllers().stream()
                 .filter(LookController.class::isInstance)
                 .count());
+    }
+
+    /**
+     * Registers Villager perception and a melee behavior in the actual zombie-family group.
+     * This guards factory wiring in addition to the sensor and memory-driven executor unit tests.
+     */
+    @Test
+    void zombieFamilyRegistersVillagerTargeting() {
+        var zombie = EntityTypes.ZOMBIE.createEntity(
+                EntityInitInfo.builder().dimension(mock(Dimension.class)).build()
+        );
+        var group = zombie.getBehaviorGroup();
+
+        assertTrue(group.getSensors().stream().anyMatch(NearestVillagerSensor.class::isInstance));
+        assertTrue(group.getBehaviors().stream()
+                .anyMatch(behavior -> behavior instanceof BehaviorImpl implementation
+                        && implementation.getExecutor() instanceof MeleeAttackExecutor));
     }
 }

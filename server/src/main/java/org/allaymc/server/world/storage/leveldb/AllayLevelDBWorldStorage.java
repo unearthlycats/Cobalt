@@ -133,6 +133,11 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
      */
     private final Lock batchLock;
     /**
+     * Serializes actor-record replacements so asynchronous writes cannot
+     * commit an older chunk digest after a newer replacement.
+     */
+    private final Lock entityWriteLock;
+    /**
      * {@code batchMode} selects deferred chunk writes and synchronous entity
      * requests while a batch accumulates. Admission and flushing access this
      * flag under {@code batchLock}.
@@ -183,6 +188,7 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
         this.batchChunks = new ArrayDeque<>();
         this.batchEntityRequests = new LinkedHashMap<>();
         this.batchLock = new ReentrantLock();
+        this.entityWriteLock = new ReentrantLock();
         this.batchMode = false;
     }
 
@@ -356,6 +362,7 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
     @Override
     public void flushBatchWrite() {
         batchLock.lock();
+        entityWriteLock.lock();
         try {
             // Holding the admission lock while leaving batch mode and draining both
             // queues keeps later requests from being appended to the batch being
@@ -378,8 +385,11 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
                 this.db.write(writeBatch);
             } catch (IOException e) {
                 throw new WorldStorageException(e);
+            } catch (RuntimeException e) {
+                throw new WorldStorageException(e);
             }
         } finally {
+            entityWriteLock.unlock();
             batchLock.unlock();
         }
     }
@@ -638,15 +648,17 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
         }
 
         var map = new Long2ObjectOpenHashMap<Entity>();
+        var repairedIds = new ArrayList<Long>();
         var idsBuf = Unpooled.wrappedBuffer(ids);
         for (var i = 0; i < ids.length; i += Long.BYTES) {
             var id = idsBuf.readLongLE();
             var nbt = this.db.get(LevelDBKey.indexEntity(id));
             if (nbt == null) {
-                // A digest can reference missing actor data; report that broken
-                // reference and continue with other actors rather than
-                // discarding every entity in the chunk.
-                log.error("NBT data for existing entity unique id {} is missing!", id);
+                // A stale or interrupted replacement can leave a digest ID
+                // without an actor record. It is not safe to recover that
+                // entity, but retaining the remaining valid IDs repairs the
+                // chunk index without deleting other actors or player data.
+                log.warn("Removing stale entity index id {} from chunk ({}, {})", id, chunkX, chunkZ);
                 continue;
             }
 
@@ -659,6 +671,24 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
             }
 
             map.put(entity.getUniqueId().getLeastSignificantBits(), entity);
+            repairedIds.add(entity.getUniqueId().getLeastSignificantBits());
+        }
+
+        if (repairedIds.size() != ids.length / Long.BYTES) {
+            var repairedBuf = ByteBufAllocator.DEFAULT.buffer(repairedIds.size() * Long.BYTES);
+            try {
+                for (var id : repairedIds) {
+                    repairedBuf.writeLongLE(id);
+                }
+                this.db.put(
+                        LevelDBKey.createEntityIdsKey(chunkX, chunkZ, dimensionType),
+                        ByteBufUtil.getBytes(repairedBuf)
+                );
+            } catch (RuntimeException e) {
+                log.error("Failed to repair stale entity index in chunk ({}, {})", chunkX, chunkZ, e);
+            } finally {
+                repairedBuf.release();
+            }
         }
 
         return map;
@@ -718,6 +748,7 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
      * must provide that ordering.
      */
     protected CompletableFuture<Void> writeEntities0(int chunkX, int chunkZ, DimensionType dimensionType, Map<Long, Entity> entities, boolean asyncWrite) {
+        entityWriteLock.lock();
         var idsBuf = ByteBufAllocator.DEFAULT.buffer();
         try (var writeBatch = this.db.createWriteBatch()) {
             var idsKey = LevelDBKey.createEntityIdsKey(chunkX, chunkZ, dimensionType);
@@ -742,9 +773,18 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
             // Entity NBT and digest bytes are already captured before
             // submission. The configured LevelDB batch close is a no-op,
             // preserving these records for asynchronous consumption.
-            return handleEntitiesWriteBatch(chunkX, chunkZ, writeBatch, asyncWrite);
+            var future = handleEntitiesWriteBatch(chunkX, chunkZ, writeBatch, asyncWrite);
+            if (asyncWrite) {
+                return future.whenComplete((ignored, failure) -> entityWriteLock.unlock());
+            }
+            entityWriteLock.unlock();
+            return future;
         } catch (IOException e) {
+            entityWriteLock.unlock();
             throw new WorldStorageException(e);
+        } catch (RuntimeException e) {
+            entityWriteLock.unlock();
+            throw e;
         } finally {
             // The batch owns a copied digest array, so the temporary buffer can be
             // released even while an asynchronously submitted database write is pending.

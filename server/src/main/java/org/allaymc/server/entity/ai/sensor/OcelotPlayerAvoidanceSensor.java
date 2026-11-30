@@ -4,10 +4,13 @@ import org.allaymc.api.entity.ai.memory.MemoryTypes;
 import org.allaymc.api.entity.ai.sensor.Sensor;
 import org.allaymc.api.entity.interfaces.EntityIntelligent;
 import org.allaymc.api.entity.interfaces.EntityPlayer;
+import org.allaymc.api.item.type.ItemTypes;
 
 /**
- * {@code OcelotPlayerAvoidanceSensor} selects the nearest visible player within ten blocks and stores that runtime ID
- * as fear memory. Ocelots react to nearby players without turning ordinary player observation into an attack target.
+ * {@code OcelotPlayerAvoidanceSensor} separates fish-player approach
+ * memory from close-player fear memory for cautious Ocelots. Sneaking fish
+ * holders may attract an Ocelot within bounded range, while nearby moving
+ * players drive the same executor-owned flee behavior used for ordinary fear.
  *
  * <p>
  * The scan uses the dimension's controlled-player set rather than a world-wide entity query, and rejects absent,
@@ -39,7 +42,9 @@ public class OcelotPlayerAvoidanceSensor implements Sensor {
         var location = ocelot.getLocation();
         double rangeSquared = RANGE * RANGE;
         double nearestDistanceSquared = rangeSquared;
+        double feedingDistanceSquared = rangeSquared;
         EntityPlayer nearest = null;
+        EntityPlayer feeding = null;
         for (var player : ocelot.getDimension().getPlayers()) {
             var candidate = player.getControlledEntity();
             if (candidate == null
@@ -49,6 +54,26 @@ public class OcelotPlayerAvoidanceSensor implements Sensor {
                 continue;
             }
             double distanceSquared = location.distanceSquared(candidate.getLocation());
+            var heldItem = candidate.getItemInHand();
+            boolean holdingFish = heldItem != null
+                    && heldItem.getCount() > 0
+                    && (heldItem.getItemType() == ItemTypes.COD
+                    || heldItem.getItemType() == ItemTypes.SALMON);
+            if (holdingFish && candidate.isSneaking()) {
+                if (distanceSquared >= 4 && distanceSquared < feedingDistanceSquared
+                        && EntityPerception.hasLineOfSight(ocelot, candidate)) {
+                    feeding = candidate;
+                    feedingDistanceSquared = distanceSquared;
+                }
+                continue;
+            }
+            if (distanceSquared < 36 && !candidate.isSneaking()
+                    && EntityPerception.hasLineOfSight(ocelot, candidate)) {
+                if (distanceSquared < nearestDistanceSquared) {
+                    nearestDistanceSquared = distanceSquared;
+                    nearest = candidate;
+                }
+            }
             if (distanceSquared >= nearestDistanceSquared
                     || !EntityPerception.hasLineOfSight(ocelot, candidate)) {
                 continue;
@@ -59,6 +84,10 @@ public class OcelotPlayerAvoidanceSensor implements Sensor {
         ocelot.getMemoryStorage().put(
                 MemoryTypes.FEAR_TARGET,
                 nearest == null ? null : nearest.getRuntimeId()
+        );
+        ocelot.getMemoryStorage().put(
+                MemoryTypes.NEAREST_FEEDING_PLAYER,
+                feeding == null ? null : feeding.getRuntimeId()
         );
     }
 

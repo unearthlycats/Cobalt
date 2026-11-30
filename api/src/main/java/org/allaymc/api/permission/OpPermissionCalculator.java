@@ -25,8 +25,7 @@ public record OpPermissionCalculator(Player player) implements PermissionCalcula
      */
     public static final Set<String> NON_OP_PERMISSIONS = new HashSet<>(Set.of(
             Permissions.ABILITY_CHAT,
-            Permissions.COMMAND_ME,
-            Permissions.COMMAND_VERSION
+            Permissions.COMMAND_ME
     ));
 
     /**

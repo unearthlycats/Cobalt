@@ -152,4 +152,46 @@ class MeleeAttackExecutorRouteTargetTest {
         verify(entity, times(2)).setMoveTarget(any());
         verify(behaviorGroup, times(2)).setRouteUpdateRequired(true);
     }
+
+    /**
+     * Resolves the dedicated Villager memory and applies melee damage after the configured cooldown.
+     * This confirms Villager pursuit can share the existing executor without overwriting player-retaliation memory.
+     */
+    @Test
+    void villagerMemoryDrivesMeleeAttack() {
+        var entity = mock(EntityIntelligent.class);
+        var villager = mock(EntityLiving.class);
+        var dimension = mock(Dimension.class);
+        var entityManager = mock(EntityManager.class);
+        var behaviorGroup = mock(BehaviorGroup.class);
+        var memoryStorage = mock(MemoryStorage.class);
+        when(entity.getMemoryStorage()).thenReturn(memoryStorage);
+        when(memoryStorage.get(MemoryTypes.NEAREST_VILLAGER)).thenReturn(7L);
+        when(entity.getDimension()).thenReturn(dimension);
+        when(dimension.getEntityManager()).thenReturn(entityManager);
+        when(entityManager.getEntity(7L)).thenReturn(villager);
+        when(entity.getBehaviorGroup()).thenReturn(behaviorGroup);
+        when(entity.getLocation()).thenReturn(new Location3d(0.5, 64, 0.5, dimension));
+        when(entity.getMovementSpeed()).thenReturn(0.1f);
+        when(entity.isPitchEnabled()).thenReturn(true);
+        when(villager.isAlive()).thenReturn(true);
+        when(villager.getEyeHeight()).thenReturn(1.6);
+        when(villager.getLocation()).thenReturn(new Location3d(1.5, 64, 0.5, dimension));
+        when(villager.attack(any())).thenReturn(true);
+
+        var executor = new MeleeAttackExecutor(
+                MemoryTypes.NEAREST_VILLAGER, 0.1f, 40, true, 30, Math.sqrt(2.5), false
+        ) {
+            @Override
+            protected float getAttackDamage(EntityIntelligent attacker, EntityLiving target) {
+                return 3.0f;
+            }
+        };
+        executor.onStart(entity);
+        for (int tick = 0; tick <= 30; tick++) {
+            assertTrue(executor.execute(entity));
+        }
+
+        verify(villager).attack(any());
+    }
 }

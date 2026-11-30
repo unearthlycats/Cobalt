@@ -8,10 +8,11 @@ import org.allaymc.server.component.ComponentProvider;
 import java.util.List;
 
 /**
- * {@code EntityStrayIntelligentImpl} preserves the typed Stray contract and
- * adds Allay intelligent-mob components for roaming, targeting, and ranged combat.
+ * {@code EntityStrayIntelligentImpl} preserves the typed Stray API while inheriting equipment-container delegation
+ * from the shared humanlike intelligent-mob implementation. Its blueprint supplies living, undead, physics, AI,
+ * head-yaw, and equipment components for spawn presentation and ranged behavior.
  */
-public class EntityStrayIntelligentImpl extends EntityIntelligentMobImpl implements EntityStray {
+public class EntityStrayIntelligentImpl extends EntityHumanLikeIntelligentMobImpl implements EntityStray {
 
     /**
      * Creates an unwired Stray implementation for blueprint construction.

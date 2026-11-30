@@ -1,5 +1,6 @@
 package org.allaymc.server.entity.ai.executor;
 
+import org.allaymc.api.block.type.BlockTypes;
 import org.allaymc.api.entity.ai.behaviorgroup.BehaviorGroup;
 import org.allaymc.api.entity.ai.memory.MemoryStorage;
 import org.allaymc.api.entity.ai.memory.MemoryTypes;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -76,6 +78,26 @@ class ZombieShelterSeekingExecutorTest {
         assertFalse(fixture.executor.execute(fixture.zombie));
         fixture.executor.onStop(fixture.zombie);
         verify(fixture.zombie.getMemoryStorage()).clear(MemoryTypes.MOVE_TARGET);
+    }
+
+    /**
+     * Accepts water as a sunlight refuge even when the candidate remains sky-exposed, without taking look ownership.
+     * Water extinguishes the Zombie, so rejecting it solely for open-sky exposure would prevent a valid escape.
+     */
+    @Test
+    void selectsWaterShelterAndLeavesLookStateAlone() {
+        var fixture = createFixture();
+        when(fixture.dimension.canPosSeeSky(anyInt(), anyInt(), anyInt())).thenReturn(true);
+        when(fixture.dimension.getBlockState(0, 64, 1)).thenReturn(BlockTypes.WATER.getDefaultState());
+
+        assertTrue(fixture.executor.shouldStart(fixture.zombie));
+        fixture.executor.onStart(fixture.zombie);
+
+        ArgumentCaptor<Vector3dc> targetCaptor = ArgumentCaptor.forClass(Vector3dc.class);
+        verify(fixture.zombie).setMoveTarget(targetCaptor.capture());
+        assertEquals(0.5, targetCaptor.getValue().x());
+        assertEquals(1.5, targetCaptor.getValue().z());
+        verify(fixture.zombie, never()).setLookTarget(org.mockito.ArgumentMatchers.any());
     }
 
     /**

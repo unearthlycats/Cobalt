@@ -819,10 +819,16 @@ public class EntityBaseComponentImpl implements EntityBaseComponent, ComponentLi
     }
 
     /**
-     * Returns a fresh default humanoid box measuring 0.6 by 1.8 blocks.
+     * Returns a fresh entity-local box from vanilla dimension data. Types
+     * without packaged bounds retain the existing 0.6 by 1.8 humanoid
+     * fallback, and {@code getAABB} applies the current scale afterward.
      */
     @Override
     public AABBdc getBaseAABB() {
+        var entityAABB = EntityDimensions.getBaseAABB(entityType.getIdentifier());
+        if (entityAABB != null) {
+            return entityAABB;
+        }
         return new AABBd(-0.3, 0.0, -0.3, 0.3, 1.8, 0.3);
     }
 

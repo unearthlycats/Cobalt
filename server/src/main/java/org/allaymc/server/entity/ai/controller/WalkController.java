@@ -33,7 +33,9 @@ import org.joml.primitives.AABBd;
  * projected collision, and a feet-level collision check; an active {@code JUMP}
  * claim suppresses this controller-owned impulse so a behavior can own a
  * species-specific leap. Sourced knockback suspends steering while ordinary
- * sunlight fire damage does not.
+ * sunlight fire damage does not. Upward sourced knockback holds steering until ground contact and non-positive
+ * vertical motion, preventing the controller from truncating the physics arc; horizontal-only hits keep the
+ * bounded tick hold.
  *
  * @author daoge_cmd
  */
@@ -79,9 +81,13 @@ public class WalkController implements Controller {
      */
     protected long observedDamageTime = -1;
     /**
-     * Inclusive entity tick through which steering remains suspended after sourced knockback.
+     * Fallback inclusive entity tick for sourced knockback; upward impulses extend suspension through ground contact.
      */
     protected long damageMovementHoldEndTick = -1;
+    /**
+     * Whether sourced upward knockback has started a movement hold that ends on ground contact.
+     */
+    protected boolean knockbackLandingHold;
     /**
      * Maximum horizontal speed increase in blocks per tick per control call,
      * or positive infinity for the immediate-steering constructor.
@@ -164,9 +170,12 @@ public class WalkController implements Controller {
      * <p>
      * A newly observed damage timestamp suspends requests only when the damage
      * has an entity or explicit knockback source. Fire ticks have neither source.
-     * After the hold, only horizontal motion substantially above walking speed
-     * remains protected; ordinary commanded walking velocity must still be
-     * corrected each tick or friction creates alternating steering gaps.
+     * Upward sourced knockback remains protected until the entity is grounded
+     * with non-positive vertical motion; horizontal-only hits use the fixed
+     * tick hold. After either condition, only horizontal motion substantially
+     * above walking speed remains protected; ordinary commanded walking
+     * velocity must still be corrected each tick or friction creates
+     * alternating steering gaps.
      *
      * <p>
      * Progress is tracked only while a usable segment remains. Forty calls
@@ -191,7 +200,19 @@ public class WalkController implements Controller {
                 lastDamage.isHasKnockback() &&
                 (lastDamage.getKnockbackSource() != null || lastDamage.getAttacker() instanceof Entity)) {
                 damageMovementHoldEndTick = lastDamageTime + DAMAGE_MOVEMENT_HOLD_TICKS;
+                if (lastDamage.getKnockbackVertical() > 0) {
+                    knockbackLandingHold = true;
+                }
             }
+        }
+        // Let sourced upward knockback complete its physics arc; the tick hold remains the fallback for horizontal-only impulses.
+        if (knockbackLandingHold) {
+            var verticalMotion = entity.getMotion().y();
+            if (!entity.isOnGround() || verticalMotion > 0) {
+                return false;
+            }
+            knockbackLandingHold = false;
+            damageMovementHoldEndTick = entity.getTick() - 1;
         }
         if (entity.getTick() <= damageMovementHoldEndTick) {
             return false;

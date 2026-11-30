@@ -1,5 +1,7 @@
 package org.allaymc.server.entity.ai.controller;
 
+import org.allaymc.api.block.data.BlockStateData;
+import org.allaymc.api.block.type.BlockState;
 import org.allaymc.api.entity.Entity;
 import org.allaymc.api.entity.ai.behavior.BehaviorControl;
 import org.allaymc.api.entity.ai.behaviorgroup.BehaviorGroup;
@@ -17,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -63,8 +66,10 @@ class WalkControllerTest {
     @Test
     void damageHoldPreservesMotionThenAllowsWalking() {
         var entity = mock(EntityIntelligent.class);
+        var damage = DamageContainer.entityAttack(mock(Entity.class), 1);
+        damage.setKnockbackVertical(0);
         when(entity.getLastDamageTime()).thenReturn(10L);
-        when(entity.getLastDamage()).thenReturn(DamageContainer.entityAttack(mock(Entity.class), 1));
+        when(entity.getLastDamage()).thenReturn(damage);
         when(entity.getTick()).thenReturn(11L, 21L);
         when(entity.hasMoveDirection()).thenReturn(true);
         when(entity.getMoveDirectionEnd()).thenReturn(new Vector3d(5, 64, 0.5));
@@ -88,6 +93,50 @@ class WalkControllerTest {
         when(entity.getMotion()).thenReturn(new Vector3d(0, 0, 0));
         assertTrue(controller.control(entity));
         verify(entity).addMotion(anyDouble(), anyDouble(), anyDouble());
+    }
+
+    /**
+     * Preserves an upward sourced impulse after the ordinary tick hold expires and resumes route steering only after landing.
+     * This guards the launch arc from a controller overwrite while still allowing AI movement to recover.
+     */
+    @Test
+    void upwardKnockbackHoldEndsOnLanding() {
+        var entity = mock(EntityIntelligent.class);
+        var group = mock(BehaviorGroup.class);
+        var dimension = mock(org.allaymc.api.world.Dimension.class);
+        var blockState = mock(BlockState.class);
+        var blockStateData = mock(BlockStateData.class);
+        var damage = DamageContainer.entityAttack(mock(Entity.class), 1);
+        damage.setKnockbackVertical(0.8);
+        when(entity.getBehaviorGroup()).thenReturn(group);
+        when(group.hasActiveControlClaim(BehaviorControl.JUMP)).thenReturn(false);
+        when(entity.getDimension()).thenReturn(dimension);
+        when(dimension.getBlockState(0, 64, 0)).thenReturn(blockState);
+        doReturn(blockStateData).when(blockState).getBlockStateData();
+        when(blockStateData.hasCollision()).thenReturn(false);
+        when(entity.getLastDamageTime()).thenReturn(10L);
+        when(entity.getLastDamage()).thenReturn(damage);
+        when(entity.getTick()).thenReturn(11L, 30L, 31L);
+        when(entity.hasMoveDirection()).thenReturn(true);
+        when(entity.getMoveDirectionEnd()).thenReturn(new Vector3d(5, 64, 0.5));
+        when(entity.getLocation()).thenReturn(new Location3d(0.5, 64, 0.5, null));
+        when(entity.getMovementSpeed()).thenReturn(0.1f);
+        when(entity.getAABB()).thenReturn(new AABBd(0, 0, 0, 0.6, 1.8, 0.6));
+        when(entity.getStepHeight()).thenReturn(0.6);
+        when(entity.getMotion()).thenReturn(
+                new Vector3d(0.1, 0.8, 0),
+                new Vector3d(0.1, -0.1, 0),
+                new Vector3d(0, 0, 0)
+        );
+        when(entity.isOnGround()).thenReturn(false, false, true);
+
+        var controller = new WalkController();
+        assertFalse(controller.control(entity));
+        assertFalse(controller.control(entity));
+        verify(entity, never()).addMotion(anyDouble(), anyDouble(), anyDouble());
+
+        assertTrue(controller.control(entity));
+        verify(entity).addMotion(anyDouble(), eq(0.0), anyDouble());
     }
 
     /**

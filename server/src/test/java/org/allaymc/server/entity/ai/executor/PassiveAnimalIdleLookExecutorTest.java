@@ -215,6 +215,26 @@ class PassiveAnimalIdleLookExecutorTest {
     }
 
     /**
+     * Keeps every Fox-style random fallback glance at eye height across repeated independent direction samples.
+     * Horizontal-only targets must not encode pitch that the look controller could apply to the animal's body.
+     */
+    @Test
+    void horizontalOnlyRandomGlancesNeverChangeTargetHeight() {
+        var dimension = createDimension(List.of());
+        var fox = createAnimal(dimension);
+        var executor = new PassiveAnimalIdleLookExecutor(
+                PassiveAnimalIdleLookExecutor.Profile.CHICKEN,
+                true
+        );
+        double eyeHeight = fox.getLocation().y() + fox.getEyeHeight();
+
+        for (int sample = 0; sample < 100; sample++) {
+            var target = executor.chooseTarget(fox, 0.9);
+            assertEquals(eyeHeight, target.y(), 1.0E-9);
+        }
+    }
+
+    /**
      * Preserves an existing behavior's look target rather than replacing or clearing shared look memory.
      * The ambient executor must not take ownership while a player-focused behavior is active.
      */

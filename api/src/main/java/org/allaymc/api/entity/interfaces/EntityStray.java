@@ -1,15 +1,14 @@
 package org.allaymc.api.entity.interfaces;
 
 import org.allaymc.api.entity.Entity;
+import org.allaymc.api.entity.component.EntityContainerHolderComponent;
 import org.allaymc.api.entity.component.EntityUndeadComponent;
 
 /**
- * {@code EntityStray} identifies stray entities through the common entity and
- * undead component contracts. {@link Entity} supplies the entity lifecycle,
- * while {@link EntityUndeadComponent} exposes the sunlight-ignition rule used
- * when consumers apply behavior to undead entities. The default sunlight rule
- * permits ignition.
+ * {@code EntityStray} identifies stray entities and exposes undead and equipment-container contracts. Its
+ * container methods represent the humanlike inventory used to synchronize held items and armor to viewers during
+ * normal entity spawning.
  */
-public interface EntityStray extends Entity, EntityUndeadComponent {
+public interface EntityStray extends Entity, EntityUndeadComponent, EntityContainerHolderComponent {
 
 }

@@ -37,16 +37,16 @@ import org.allaymc.server.entity.impl.EntityWitherSkeletonIntelligentImpl;
 import java.util.Objects;
 
 /**
- * {@code SkeletonFamilyTypeFactory} creates typed Skeleton, Stray, Bogged,
- * and Wither Skeleton entities with living, undead, physics, AI, head yaw,
- * ranged targeting, and species-specific combat components.
+ * {@code SkeletonFamilyTypeFactory} creates typed Skeleton, Stray, Bogged, and Wither Skeleton entities with living,
+ * undead, physics, AI, head yaw, ranged targeting, and species-specific combat components.
  *
  * <p>
- * The factory preserves each generated public skeleton interface by selecting
- * a handwritten intelligent implementation instead of replacing a typed
- * implementation with `EntityIntelligentMobImpl`. Each profile receives fresh
- * component state and a fresh behavior group, while the shared ranged executor
- * owns route, look, charge, fire, and close-melee fallback decisions.
+ * The factory preserves each generated public skeleton interface by selecting a handwritten intelligent implementation
+ * instead of replacing a typed implementation with {@code EntityIntelligentMobImpl}. Each profile receives fresh
+ * component state and a fresh behavior group, while the shared ranged executor separates each species' firing distance
+ * from its longer pursuit limit. Visible targets in range stop route movement without cancelling vertical physics;
+ * targets beyond the firing band remain pursuable through the same route finder, preventing stationary Skeletons from
+ * failing to close distance and ordinary horizontal steering from continuing during a shot.
  */
 public final class SkeletonFamilyTypeFactory {
 
@@ -176,7 +176,7 @@ public final class SkeletonFamilyTypeFactory {
      */
     private static BehaviorGroupImpl createBehaviorGroup(SkeletonRangedAttackExecutor.Profile profile) {
         return BehaviorGroupImpl.builder()
-                .sensor(new SkeletonCombatTargetSensor(profile.getRange(), 10))
+                .sensor(new SkeletonCombatTargetSensor(profile.getTrackingRange(), 10))
                 .behavior(BehaviorImpl.builder()
                         .executor(new SkeletonRangedAttackExecutor(profile))
                         .evaluator(entity -> entity.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET) != null)

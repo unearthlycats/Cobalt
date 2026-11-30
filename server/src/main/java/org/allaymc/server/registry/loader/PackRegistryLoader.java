@@ -14,6 +14,7 @@ import org.allaymc.server.pack.PackEncryptor;
 import org.allaymc.server.pack.PackUtils;
 import org.allaymc.server.pack.defaults.BehaviorPack;
 import org.allaymc.server.pack.defaults.ResourcePack;
+import org.allaymc.server.pack.loader.FoxAnimationPackLoader;
 import org.allaymc.server.pack.loader.InPluginPackLoader;
 import org.allaymc.server.pack.loader.ZipPackLoader;
 import org.allaymc.server.plugin.DefaultPluginSource;
@@ -25,18 +26,19 @@ import java.nio.file.StandardCopyOption;
 import java.util.*;
 
 /**
- * {@code PackRegistryLoader} discovers packs from the resource-pack and plugin directories and
- * constructs registered pack implementations from valid manifests. Loader factories are tried
- * in insertion order, while pack factories are selected by the first manifest module's type.
- * Pack UUIDs index the result, so duplicate UUIDs replace earlier entries in an unspecified
- * discovery order.
+ * {@code PackRegistryLoader} discovers the bundled Fox animation pack and external packs from
+ * resource and plugin directories, then constructs implementations from valid manifests. Loader
+ * factories are tried in insertion order, while pack factories are selected by the first manifest
+ * module's type. Pack UUIDs index the result, so duplicate UUIDs replace earlier entries in an
+ * unspecified discovery order.
  *
  * <p>
  * Construction prepares directories and optionally encrypts ordinary ZIP packs before
- * discovery. Encryption first preserves a backup, moves the source aside, writes the encrypted
- * replacement, and finally writes its key sidecar. The temporary input is deleted even when
- * encryption fails, and no automatic rollback restores the original path; the backup therefore
- * remains the recovery source for a failed conversion.
+ * discovery. The bundled Fox pack joins the same manifest, hashing, and transfer pipeline without
+ * being extracted or encrypted on disk. External ZIP encryption first preserves a backup, moves
+ * the source aside, writes the encrypted replacement, and finally writes its key sidecar. The
+ * temporary input is deleted even when encryption fails, and no automatic rollback restores the
+ * original path; the backup therefore remains the recovery source for a failed conversion.
  *
  * @author daoge_cmd
  */
@@ -89,11 +91,11 @@ public class PackRegistryLoader implements RegistryLoader<Void, Map<UUID, Pack>>
     }
 
     /**
-     * Discovers supported packs in the configured directories and returns a mutable UUID map.
+     * Discovers the required bundled Fox pack and supported directory packs,
+     * returning a mutable UUID map.
      * Invalid manifests and unsupported module types are skipped; duplicate UUIDs overwrite
-     * earlier
-     * results without a defined directory priority. Other loader or factory failures abort loading
-     * without undoing prior external side effects.
+     * earlier results without a defined directory priority. Other loader or factory failures abort
+     * loading without undoing prior external side effects.
      */
     @SneakyThrows
     @Override
@@ -107,6 +109,8 @@ public class PackRegistryLoader implements RegistryLoader<Void, Map<UUID, Pack>>
         }
 
         List<PackLoader> foundedLoaders = new ArrayList<>();
+        // Keep the required Fox animation pack in the standard manifest, hash, and transfer pipeline.
+        foundedLoaders.add(new FoxAnimationPackLoader());
         for (var path : PACKS_PATHS) {
             try (var stream = Files.newDirectoryStream(path)) {
                 for (var entry : stream) {

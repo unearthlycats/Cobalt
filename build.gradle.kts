@@ -2,7 +2,12 @@ import com.vanniktech.maven.publish.MavenPublishBaseExtension
 
 plugins {
     id("java-library")
+    kotlin("jvm") version "2.4.20-RC"
     alias(libs.plugins.publish) apply false
+}
+
+repositories {
+    mavenCentral()
 }
 
 tasks.jar {
@@ -11,6 +16,7 @@ tasks.jar {
 
 subprojects {
     apply(plugin = "java-library")
+    apply(plugin = "org.jetbrains.kotlin.jvm")
 
     group = "org.allaymc.allay"
 
@@ -36,6 +42,10 @@ subprojects {
         }
     }
 
+    kotlin {
+        jvmToolchain(21)
+    }
+
     repositories {
         mavenCentral()
         maven("https://www.jetbrains.com/intellij-repository/releases/")
@@ -45,6 +55,7 @@ subprojects {
     }
 
     dependencies {
+        compileOnly(kotlin("stdlib"))
         compileOnly(rootProject.libs.lombok)
         annotationProcessor(rootProject.libs.lombok)
 

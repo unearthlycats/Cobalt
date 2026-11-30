@@ -8,11 +8,11 @@ import org.allaymc.server.component.ComponentProvider;
 import java.util.List;
 
 /**
- * {@code EntitySkeletonIntelligentImpl} preserves the generated Skeleton
- * typed contract while supplying Allay's intelligent-mob implementation.
- * Components provide AI, living, undead, physics, and independent head state.
+ * {@code EntitySkeletonIntelligentImpl} implements the typed Skeleton API on an intelligent-mob base that delegates
+ * its equipment-container contract. The family factory supplies living, undead, physics, AI, head-yaw, and humanlike
+ * equipment components for the entity blueprint.
  */
-public class EntitySkeletonIntelligentImpl extends EntityIntelligentMobImpl implements EntitySkeleton {
+public class EntitySkeletonIntelligentImpl extends EntityHumanLikeIntelligentMobImpl implements EntitySkeleton {
 
     /**
      * Creates an unwired Skeleton implementation for blueprint construction.

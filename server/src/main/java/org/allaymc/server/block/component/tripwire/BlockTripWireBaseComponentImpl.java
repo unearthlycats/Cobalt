@@ -66,13 +66,16 @@ public class BlockTripWireBaseComponentImpl extends BlockBaseComponentImpl {
 
     /**
      * Marks an unpowered segment active and requests hook reevaluation plus a later
-     * entity check. Attachment, disarmed state, and the triggering entity's kind do not
-     * gate activation in this callback; an already powered snapshot returns
+     * entity check. Player contact passes through the unified interaction gate first;
+     * non-player activation remains unchanged, and an already powered snapshot returns
      * immediately.
      */
     @Override
     public void onEntityInside(Block block, Entity entity) {
         if (block.getPropertyValue(POWERED_BIT)) {
+            return;
+        }
+        if (!allowPlayerPhysicalInteraction(block, entity)) {
             return;
         }
 

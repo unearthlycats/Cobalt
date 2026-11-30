@@ -18,16 +18,18 @@ import static org.allaymc.api.block.property.type.BlockPropertyTypes.CAULDRON_LI
 import static org.allaymc.api.block.property.type.BlockPropertyTypes.FILL_LEVEL;
 
 /**
- * {@code ItemWearableComponentImpl} equips an item in its configured armor slot
- * during player interactions. The component can disable interaction-based wearing
- * while still exposing the armor type. Dyeable items defer water-cauldron clicks
- * to the block behavior so color interactions can proceed before equipment
- * changes.
+ * {@code ItemWearableComponentImpl} handles armor-slot equipment for wearable item interactions. Its policies separate
+ * whether an item can be worn from whether block use may be intercepted for wearing.
+ *
+ * <p>
+ * Block-use events can precede ordinary block placement, so {@code wearOnBlockUse} lets placeable wearable items
+ * decline that event and continue through their placement behavior. Dyeable items also leave filled-water-cauldron
+ * clicks to block behavior. Air-use equipment transfers exactly one item to armor, returns the remainder to the
+ * selected inventory slot, and only swaps an occupied armor slot when the held stack has one item.
  *
  * @author daoge_cmd
  */
 public class ItemWearableComponentImpl implements ItemWearableComponent {
-
 
     /**
      * Configured armor equipment slot type.
@@ -40,6 +42,10 @@ public class ItemWearableComponentImpl implements ItemWearableComponent {
      * is invoked.
      */
     protected final boolean wearWhenInteract;
+    /**
+     * Whether a block-use event may equip this item before block placement is considered.
+     */
+    protected final boolean wearOnBlockUse;
 
     /**
      * Creates a wearable component with interaction-based equipment enabled.
@@ -47,24 +53,36 @@ public class ItemWearableComponentImpl implements ItemWearableComponent {
      * equipment attempts; this component holds no mutable per-stack state.
      */
     public ItemWearableComponentImpl(ArmorType armorType) {
-        this(armorType, true);
+        this(armorType, true, true);
     }
 
     /**
      * Creates a wearable component with a caller-selected interaction policy.
-     * The component retains the armor type and flag without validation; disabling
-     * the flag makes its equipment helper leave inventories unchanged.
+     * The same policy controls both air equipment and block-use equipment, preserving the original constructor's
+     * behavior for callers that do not distinguish those interaction paths.
      */
     public ItemWearableComponentImpl(ArmorType armorType, boolean wearWhenInteract) {
-        this.armorType = armorType;
-        this.wearWhenInteract = wearWhenInteract;
+        this(armorType, wearWhenInteract, wearWhenInteract);
     }
 
     /**
-     * Handles a block-use event by attempting to equip this item.
-     * Missing interaction data and dyeable-item clicks on a filled water cauldron
-     * return without marking the event handled; other paths mark it handled even
-     * when interaction-based wearing is disabled.
+     * Creates a wearable component with separate air-equipment and block-use policies. Set {@code wearOnBlockUse} to
+     * {@code false} for wearable items that must reach their normal block-placement handler when used on a block.
+     *
+     * @param armorType armor slot used for equipment
+     * @param wearWhenInteract whether air and eligible block interactions can equip the item
+     * @param wearOnBlockUse whether block use is consumed by equipment before placement
+     */
+    public ItemWearableComponentImpl(ArmorType armorType, boolean wearWhenInteract, boolean wearOnBlockUse) {
+        this.armorType = armorType;
+        this.wearWhenInteract = wearWhenInteract;
+        this.wearOnBlockUse = wearOnBlockUse;
+    }
+
+    /**
+     * Handles block use before the transaction attempts ordinary placement. Missing interaction data and water
+     * cauldron dyeing remain unhandled; a disabled wear policy preserves the prior handled result, while
+     * {@code wearOnBlockUse == false} explicitly lets placement continue.
      */
     @EventHandler
     protected void onUseItemOnBlock(CItemUseOnBlockEvent event) {
@@ -88,12 +106,21 @@ public class ItemWearableComponentImpl implements ItemWearableComponent {
             }
         }
 
+        if (!wearWhenInteract) {
+            event.setCanBeUsed(true);
+            return;
+        }
+        if (!wearOnBlockUse) {
+            return;
+        }
+
         equipArmor(interactInfo.player(), itemStack);
         event.setCanBeUsed(true);
     }
 
     /**
-     * Attempts interaction-based equipment for the player supplied by the air-click event.
+     * Attempts immediate air-use equipment for the player supplied by the item interaction event. The handler leaves
+     * item consumption and inventory synchronization to the container operations performed by {@code equipArmor}.
      */
     @EventHandler
     protected void onRightClickItemInAir(CItemRightClickInAirEvent event) {
@@ -101,24 +128,44 @@ public class ItemWearableComponentImpl implements ItemWearableComponent {
     }
 
     /**
-     * Moves the supplied stack into the configured armor slot when wearing is enabled.
-     * An occupied armor slot becomes the player's held stack; an empty slot clears
-     * the hand before assignment. The helper retains stack references and plays equip
-     * sound after updating the armor slot.
+     * Equips one item and preserves the held stack's remainder through inventory container updates. An empty armor
+     * slot accepts a one-count copy, while a larger held stack leaves a separately copied remainder in hand.
+     *
+     * <p>
+     * An occupied armor slot is swapped into the hand only for a one-item held stack; a larger stack is left
+     * unchanged because the hand cannot hold both the old armor and the remaining wearable items. Container setters
+     * publish the resulting slot updates, and equip sound plays only after the armor assignment succeeds.
      */
     protected void equipArmor(EntityPlayer player, ItemStack itemStack) {
-        if (!wearWhenInteract) {
+        if (!wearWhenInteract || itemStack.getCount() <= 0) {
             return;
         }
 
-        var armorType = getArmorType();
+        int armorSlot = getArmorType().ordinal();
         var armorContainer = player.getContainer(ContainerTypes.ARMOR);
-        if (armorContainer.isEmpty(armorType.ordinal())) {
-            player.getContainer(ContainerTypes.INVENTORY).clearItemInHand();
-        } else {
-            player.getContainer(ContainerTypes.INVENTORY).setItemInHand(armorContainer.getItemStack(armorType.ordinal()));
+        var inventory = player.getContainer(ContainerTypes.INVENTORY);
+        boolean armorSlotEmpty = armorContainer.isEmpty(armorSlot);
+        if (!armorSlotEmpty && itemStack.getCount() != 1) {
+            return;
         }
-        armorContainer.setItemStack(getArmorType().ordinal(), itemStack);
+
+        var equippedItem = itemStack.copy(true);
+        equippedItem.setCount(1);
+        var remainder = itemStack.getCount() > 1 ? itemStack.copy(true) : null;
+        if (remainder != null) {
+            remainder.setCount(itemStack.getCount() - 1);
+        }
+
+        if (armorSlotEmpty) {
+            if (remainder == null) {
+                inventory.clearItemInHand();
+            } else {
+                inventory.setItemInHand(remainder);
+            }
+        } else {
+            inventory.setItemInHand(armorContainer.getItemStack(armorSlot));
+        }
+        armorContainer.setItemStack(armorSlot, equippedItem);
         player.getDimension().addSound(player.getLocation(), new EquipItemSound(itemStack.getItemType()));
     }
 }

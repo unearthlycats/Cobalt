@@ -5,16 +5,17 @@ import org.allaymc.api.entity.interfaces.EntityIntelligent;
 import org.allaymc.api.world.Dimension;
 import org.allaymc.server.entity.ai.route.posevaluator.SpacePosEvaluator;
 import org.joml.Vector3d;
+import org.joml.primitives.AABBd;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * {@code SpaceAStarRouteFinder} adapts the bounded A* search to twenty-six
+ * {@code SpaceAStarRouteFinder} adapts bounded A* search to twenty-six
  * neighboring cells for flying or swimming entities. Candidate positions use
- * cell centers, reject any block reporting collision, and then delegate
- * suitability to the configured space evaluator. The subclass retains the base
- * search's partial-path and active-entity smoothing behavior.
+ * cell centers, reject block shapes intersecting the entity's scaled bounds,
+ * and delegate environmental suitability while retaining the base search's
+ * partial-path and active-entity smoothing behavior.
  *
  * <p>
  * Three-dimensional diagonal distance orders the frontier, while arrival uses a
@@ -82,9 +83,10 @@ public class SpaceAStarRouteFinder extends FlatAStarRouteFinder {
 
     /**
      * Returns passable centered nodes for all twenty-six adjacent cells. Each
-     * candidate is checked independently, so diagonal transitions do not
-     * additionally require neighboring orthogonal cells to be passable for the
-     * entity.
+     * candidate is checked against the entity's complete scaled bounds, so a
+     * wide entity cannot route through a one-block gap that only fits its
+     * center. Diagonal transitions still do not require every orthogonal cell
+     * to be independently passable.
      */
     @Override
     protected List<Node> getNeighbors(Node current, Dimension dimension, EntityIntelligent entity) {
@@ -108,17 +110,39 @@ public class SpaceAStarRouteFinder extends FlatAStarRouteFinder {
     }
 
     /**
-     * Returns whether the cell has no collision and its center passes the space
-     * evaluator. Missing block states and any collision data reject the cell
-     * before the evaluator is invoked.
+     * Returns whether the entity can occupy the candidate cell without any
+     * intersecting block shape and the cell center passes the domain evaluator.
+     * Missing block states reject the candidate because their collision and
+     * fluid contents are unknown.
      */
     protected boolean isSpacePassable(int x, int y, int z, Dimension dimension, EntityIntelligent entity) {
-        var blockState = dimension.getBlockState(x, y, z);
-        if (blockState == null) return false;
+        var position = new Vector3d(x + 0.5, y + 0.5, z + 0.5);
+        var entityAABB = new AABBd(entity.getAABB()).translate(position);
+        int minX = (int) Math.floor(entityAABB.minX);
+        int minY = (int) Math.floor(entityAABB.minY);
+        int minZ = (int) Math.floor(entityAABB.minZ);
+        int maxX = (int) Math.floor(entityAABB.maxX);
+        int maxY = (int) Math.floor(entityAABB.maxY);
+        int maxZ = (int) Math.floor(entityAABB.maxZ);
 
-        if (blockState.getBlockStateData().hasCollision()) return false;
+        for (int blockX = minX; blockX <= maxX; blockX++) {
+            for (int blockY = minY; blockY <= maxY; blockY++) {
+                for (int blockZ = minZ; blockZ <= maxZ; blockZ++) {
+                    var blockState = dimension.getBlockState(blockX, blockY, blockZ);
+                    if (blockState == null) {
+                        return false;
+                    }
+                    var blockData = blockState.getBlockStateData();
+                    if (blockData.hasCollision()
+                            && blockData.collisionShape().translate(blockX, blockY, blockZ)
+                            .intersectsAABB(entityAABB)) {
+                        return false;
+                    }
+                }
+            }
+        }
 
-        return spacePosEvaluator.evaluate(entity, new Vector3d(x + 0.5, y + 0.5, z + 0.5));
+        return spacePosEvaluator.evaluate(entity, position);
     }
 
     /**

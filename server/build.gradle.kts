@@ -78,6 +78,9 @@ tasks {
         dependsOn("generateGitProperties")
         // input directory
         from("${rootProject.projectDir}/data/resources")
+        from("${rootProject.projectDir}/data/resources/unpacked/entity_data.json") {
+            into("entity-data")
+        }
         // exclude unpacked folder and block_palette.nbt
         exclude("unpacked")
     }

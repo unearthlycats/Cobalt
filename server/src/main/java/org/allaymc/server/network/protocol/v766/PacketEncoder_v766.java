@@ -16,12 +16,10 @@ import org.allaymc.api.dialog.Dialog;
 import org.allaymc.api.dialog.ModelSettings;
 import org.allaymc.api.entity.Entity;
 import org.allaymc.api.entity.action.*;
-import org.allaymc.api.entity.ai.memory.MemoryTypes;
 import org.allaymc.api.entity.component.*;
 import org.allaymc.api.entity.data.EntityAnimation;
 import org.allaymc.api.entity.effect.EffectInstance;
 import org.allaymc.api.entity.interfaces.*;
-import org.allaymc.api.entity.type.EntityTypes;
 import org.allaymc.api.entity.property.type.BooleanPropertyType;
 import org.allaymc.api.entity.property.type.EnumPropertyType;
 import org.allaymc.api.entity.property.type.FloatPropertyType;
@@ -60,7 +58,6 @@ import org.allaymc.server.AllayServer;
 import org.allaymc.server.container.ContainerNetworkInfo;
 import org.allaymc.server.container.impl.UnopenedContainerId;
 import org.allaymc.server.container.processor.ContainerActionProcessor;
-import org.allaymc.server.entity.component.animal.TameableAnimalData;
 import org.allaymc.server.network.NetworkHelper;
 import org.allaymc.server.network.protocol.PacketEncoder;
 import org.allaymc.server.network.protocol.ProtocolData;
@@ -483,17 +480,17 @@ public class PacketEncoder_v766 extends PacketEncoder {
         // is encoded.
         chunk.applyOperation(unsafeChunk -> packet[0] = useSubChunkSending
                         ? createSubChunkLevelChunkPacket(
-                                (AllayUnsafeChunk) unsafeChunk,
-                                cache,
-                                playerId,
-                                cacheGeneration
-                        )
+                        (AllayUnsafeChunk) unsafeChunk,
+                        cache,
+                        playerId,
+                        cacheGeneration
+                )
                         : createFullLevelChunkPacket(
-                                (AllayUnsafeChunk) unsafeChunk,
-                                cache,
-                                playerId,
-                                cacheGeneration
-                        ),
+                        (AllayUnsafeChunk) unsafeChunk,
+                        cache,
+                        playerId,
+                        cacheGeneration
+                ),
                 OperationType.READ,
                 OperationType.READ
         );
@@ -927,11 +924,11 @@ public class PacketEncoder_v766 extends PacketEncoder {
                 int ySign = teleport.diff().y() < 0 ? 1 << 25 : 0;
                 int zSign = teleport.diff().z() < 0 ? 1 << 26 : 0;
                 int data = (Math.abs(teleport.diff().x()) << 16)
-                           | (Math.abs(teleport.diff().y()) << 8)
-                           | Math.abs(teleport.diff().z())
-                           | xSign
-                           | ySign
-                           | zSign;
+                        | (Math.abs(teleport.diff().y()) << 8)
+                        | Math.abs(teleport.diff().z())
+                        | xSign
+                        | ySign
+                        | zSign;
                 packet.setType(LevelEvent.PARTICLE_DRAGON_EGG);
                 packet.setData(data);
             }
@@ -974,7 +971,7 @@ public class PacketEncoder_v766 extends PacketEncoder {
                 packet.setType(ParticleType.ICON_CRACK);
                 packet.setData(
                         (itemBreak.itemStack().getItemType().getRuntimeId() << 16)
-                        | itemBreak.itemStack().getMeta()
+                                | itemBreak.itemStack().getMeta()
                 );
             }
             case SplashParticle splash -> {
@@ -1555,30 +1552,12 @@ public class PacketEncoder_v766 extends PacketEncoder {
     }
 
     /**
-     * Adds metadata unique to supported concrete entity kinds. Enderman anger derives from attack-target memory so the
-     * Bedrock angry flag follows the same state used by server-side pursuit. Tamed Cats and Wolves publish their
-     * persisted collar dye only while the tamed flag is set; missing projectile owners use minus one, optional values
-     * are omitted when unavailable, and unrecognized kinds add no further entries.
+     * Adds metadata unique to supported concrete entity kinds. Missing
+     * projectile owners use minus one, optional name or damage information is
+     * omitted when unavailable, and unrecognized entity kinds add no further
+     * entries.
      */
     private static void addTypeSpecificMetadata(Entity entity, EntityDataMap metadata) {
-        if (entity.getEntityType() == EntityTypes.ENDERMAN && entity instanceof EntityIntelligent enderman) {
-            metadata.setFlag(
-                    EntityFlag.ANGRY,
-                    enderman.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET) != null
-            );
-        }
-        if (entity.getEntityType() == EntityTypes.GOAT && entity instanceof EntityIntelligent goat) {
-            metadata.setFlag(
-                    EntityFlag.RAM_ATTACK,
-                    goat.getMemoryStorage().get(MemoryTypes.GOAT_RAM_ATTACKING)
-            );
-        }
-        if (entity.getEntityType() == EntityTypes.FOX && entity instanceof EntityIntelligent fox) {
-            metadata.setFlag(
-                    EntityFlag.STALKING,
-                    fox.getMemoryStorage().get(MemoryTypes.FOX_STALKING)
-            );
-        }
         switch (entity) {
             case EntityTnt tnt -> {
                 metadata.setFlag(EntityFlag.IGNITED, true);
@@ -1682,52 +1661,6 @@ public class PacketEncoder_v766 extends PacketEncoder {
             }
             case EntitySheep sheep -> metadata.setFlag(EntityFlag.SHEARED, sheep.isSheared());
             default -> {
-            }
-        }
-        if (entity instanceof org.allaymc.api.entity.interfaces.EntityIntelligent intelligent) {
-            if (entity.getEntityType() == EntityTypes.CREEPER) {
-                boolean ignited = intelligent.getMemoryStorage().get(MemoryTypes.CREEPER_IGNITED);
-                metadata.setFlag(EntityFlag.IGNITED, ignited);
-                metadata.put(
-                        EntityDataTypes.OLD_SWELL,
-                        intelligent.getMemoryStorage().get(MemoryTypes.CREEPER_FUSE_TICKS)
-                );
-                metadata.put(EntityDataTypes.SWELL_DIRECTION, ignited ? 1 : -1);
-            }
-            if (TameableAnimalData.isTameable(entity)) {
-                boolean tamed = TameableAnimalData.isTamed(entity);
-                metadata.setFlag(EntityFlag.TAMED, tamed);
-                metadata.setFlag(EntityFlag.SITTING, tamed && TameableAnimalData.isSitting(entity));
-                if (entity.getEntityType() == EntityTypes.CAT) {
-                    metadata.setFlag(
-                            EntityFlag.TEMPTED,
-                            !tamed && intelligent.getMemoryStorage().get(MemoryTypes.NEAREST_FEEDING_PLAYER) != null
-                    );
-                } else if (entity.getEntityType() == EntityTypes.WOLF) {
-                    metadata.setFlag(
-                            EntityFlag.TEMPTED,
-                            intelligent.getMemoryStorage().get(MemoryTypes.NEAREST_FEEDING_PLAYER) != null
-                    );
-                }
-                if (tamed) {
-                    metadata.put(EntityDataTypes.OWNER_EID, TameableAnimalData.getOwnerRuntimeId(entity));
-                    metadata.put(EntityDataTypes.COLOR, (byte) TameableAnimalData.getCollarColor(entity).ordinal());
-                }
-            }
-            if (entity.getEntityType() == EntityTypes.GUARDIAN
-                    || entity.getEntityType() == EntityTypes.ELDER_GUARDIAN) {
-                Long targetId = intelligent.getMemoryStorage().get(MemoryTypes.ATTACK_TARGET);
-                var target = targetId == null
-                        ? null
-                        : entity.getDimension().getEntityManager().getEntity(targetId);
-                metadata.put(
-                        EntityDataTypes.TARGET_EID,
-                        target == null ? -1L : target.getRuntimeId()
-                );
-            }
-            if (entity.getEntityType() == EntityTypes.BAT) {
-                boolean resting = intelligent.getMemoryStorage().get(MemoryTypes.BAT_RESTING);
-                metadata.setFlag(EntityFlag.SLEEPING, resting);
             }
         }
     }
@@ -2064,14 +1997,6 @@ public class PacketEncoder_v766 extends PacketEncoder {
                     List.of(createEntityEventPacket(entity, EntityEventType.LOVE_PARTICLES, 0));
             case SimpleEntityAction.EAT_GRASS ->
                     List.of(createEntityEventPacket(entity, EntityEventType.EAT_GRASS, 0));
-            case SimpleEntityAction.PRIME_CREEPER ->
-                    List.of(createEntityEventPacket(entity, EntityEventType.PRIME_CREEPER, 0));
-            case SimpleEntityAction.TAME_SUCCEEDED ->
-                    List.of(createEntityEventPacket(entity, EntityEventType.TAME_SUCCEEDED, 0));
-            case SimpleEntityAction.TAME_FAILED ->
-                    List.of(createEntityEventPacket(entity, EntityEventType.TAME_FAILED, 0));
-            case SimpleEntityAction.JUMP ->
-                    List.of(createEntityEventPacket(entity, EntityEventType.JUMP, 0));
             default -> throw new IllegalStateException(
                     "Unhandled entity action type: " + action.getClass().getSimpleName()
             );
@@ -2848,9 +2773,9 @@ public class PacketEncoder_v766 extends PacketEncoder {
         // values while the unchanged alpha byte retains the source
         // transparency.
         return ((argb >> 16) & 0xFF) |
-               ((argb >> 8) & 0xFF) << 8 |
-               (argb & 0xFF) << 16 |
-               ((argb >> 24) & 0xFF) << 24;
+                ((argb >> 8) & 0xFF) << 8 |
+                (argb & 0xFF) << 16 |
+                ((argb >> 24) & 0xFF) << 24;
     }
 
     /**
@@ -3620,7 +3545,7 @@ public class PacketEncoder_v766 extends PacketEncoder {
             case ShapedRecipeData shaped -> ShapedRecipeData.of(
                     shaped.getType(), shaped.getId(), shaped.getWidth(), shaped.getHeight(),
                     new ArrayList<>(shaped.getIngredients()), copyItems(shaped.getResults()), shaped.getUuid(),
-                    shaped.getTag(), shaped.getPriority(), shaped.getNetId(), shaped.isAssumeSymetry(),
+                    shaped.getTag(), shaped.getPriority(), shaped.getNetId(), shaped.isAssumeSymmetry(),
                     copyRequirement(shaped.getRequirement())
             );
             case ShapelessRecipeData shapeless -> ShapelessRecipeData.of(

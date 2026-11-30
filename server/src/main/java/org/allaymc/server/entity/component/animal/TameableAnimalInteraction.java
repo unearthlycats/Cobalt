@@ -49,6 +49,19 @@ public final class TameableAnimalInteraction {
      */
     static boolean handle(Entity entity, EntityPlayer player, ItemStack itemStack, RandomGenerator random) {
         Objects.requireNonNull(random, "random");
+        if (entity.getEntityType() == EntityTypes.OCELOT
+                && (itemStack != null && itemStack.getCount() > 0)
+                && (itemStack.getItemType() == ItemTypes.COD || itemStack.getItemType() == ItemTypes.SALMON)
+                && player.getGameMode() != GameMode.SPECTATOR) {
+            if (player.getGameMode() != GameMode.CREATIVE) {
+                consumeOne(player, itemStack);
+            }
+            if (random.nextInt(3) == 0) {
+                entity.applyAction(SimpleEntityAction.IN_LOVE);
+            }
+            entity.getDimension().addSound(entity.getLocation(), new CustomSound(SoundNames.MOB_CAT_HISS));
+            return true;
+        }
         if (!TameableAnimalData.isTameable(entity) || player == null || player.getGameMode() == GameMode.SPECTATOR) {
             return false;
         }

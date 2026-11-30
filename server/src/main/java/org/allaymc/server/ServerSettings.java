@@ -508,11 +508,14 @@ public class ServerSettings extends OkaeriConfig {
         @Comment("However, it may also increase the time it takes to send the packs")
         private int maxChunkSize = 100;
 
-        /** Mandatory resource-pack acceptance advertisement. */
+        /**
+         * {@code forceResourcePacks} defaults to true, requiring pack acceptance
+         * because bundled Fox pounce choreography depends on client animations.
+         */
         @Comment("true - the player must accept resource packs, otherwise he will not log in to the server")
         @Comment("false - the player can log in to the server without accepting resource packs")
         @CustomKey("force-resource-packs")
-        private boolean forceResourcePacks = false;
+        private boolean forceResourcePacks = true;
 
         /**
          * {@code allowClientResourcePacks} permits client packs by clearing

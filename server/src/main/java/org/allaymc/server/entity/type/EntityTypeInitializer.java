@@ -29,6 +29,7 @@ import org.allaymc.server.entity.ai.route.finder.FlatAStarRouteFinder;
 import org.allaymc.server.entity.ai.route.posevaluator.WalkingPosEvaluator;
 import org.allaymc.server.entity.ai.sensor.NearestFeedingPlayerSensor;
 import org.allaymc.server.entity.ai.sensor.NearestPlayerSensor;
+import org.allaymc.server.entity.ai.sensor.NearestVillagerSensor;
 import org.allaymc.server.entity.component.*;
 import org.allaymc.server.entity.component.animal.*;
 import org.allaymc.server.entity.component.humanlike.EntityHumanLikeBaseComponentImpl;
@@ -57,12 +58,19 @@ import static org.allaymc.server.entity.ai.evaluator.LogicHelper.any;
  * and route coordination to their behavior groups.
  *
  * <p>
- * The four farm-animal
- * registrations share validated wandering, recent-damage escape, and scheduled
- * ambient head-look behavior, with distinct first-activation and recurring
- * profiles for each species. Zombie-family registrations use bounded walking
- * acceleration and matching body turns, while their behavior groups retain
- * usable paths until target changes or navigation stops progressing.
+ * The four farm-animal registrations share validated wandering, recent-damage escape, and scheduled ambient head-look
+ * behavior, with distinct first-activation and recurring profiles for each species. Zombie-family registrations use
+ * bounded walking acceleration and matching body turns, while their behavior groups retain usable paths until target
+ * changes or navigation stops progressing. They separately observe nearby Villagers, preserve retaliation memory,
+ * and let sunlight-threatened variants route toward water or shade without taking look-controller ownership.
+ *
+ * <p>
+ * Generic land profiles add only the sensors and behaviors appropriate to each selected species; they do not
+ * substitute for missing vanilla systems such as schedules, POI claims, or complete environmental reactions. Cats
+ * use raw-fish temptation with movement-sensitive fear, skeleton variants separate firing distance from pursuit range,
+ * and golem registrations attach their own combat or terrain behavior while retaining shared route and physics
+ * controllers. Every behavior registration declares scheduler controls, including explicit empty claims for
+ * independent state updates, so concurrent actions remain intentional rather than bypassing arbitration.
  *
  * @author daoge_cmd
  */
@@ -293,10 +301,10 @@ public final class EntityTypeInitializer {
     }
 
     /**
-     * Registers villagers with living state and human-sized entity physics and
-     * publishes their built-in type reference. Each builder registers its type
-     * before assigning that type's global reference; a later failure leaves
-     * preceding registrations and assignments in place.
+     * Registers villagers with living state, human-sized physics, and baby
+     * scale restoration from NBT. Each builder registers its type before
+     * assigning that type's global reference; a later failure leaves preceding
+     * registrations and assignments in place.
      */
     public static void initVillagerV2() {
         EntityTypes.VILLAGER_V2 = AllayEntityType
@@ -304,6 +312,7 @@ public final class EntityTypeInitializer {
                 .vanillaEntity(EntityId.VILLAGER_V2)
                 .addComponent(EntityLivingComponentImpl::new, EntityLivingComponentImpl.class)
                 .addComponent(EntityHumanPhysicsComponentImpl::new, EntityHumanPhysicsComponentImpl.class)
+                .addComponent(EntityBabyComponentImpl::new, EntityBabyComponentImpl.class)
                 .build();
     }
 
@@ -407,6 +416,7 @@ public final class EntityTypeInitializer {
     private static BehaviorGroupImpl createZombieFamilyBehaviorGroup(boolean sunlightIgnition) {
         var builder = BehaviorGroupImpl.builder()
                 .sensor(new NearestPlayerSensor(40, 0, 20))
+                .sensor(new NearestVillagerSensor(40, 10))
                 .coreBehavior(BehaviorImpl.builder()
                         .executor(new ZombieIdleLookExecutor())
                         .evaluator(entity -> true)
@@ -418,7 +428,7 @@ public final class EntityTypeInitializer {
                     .executor(shelterExecutor)
                     .evaluator(shelterExecutor::shouldStart)
                     .priority(4)
-                    .controls(BehaviorControl.MOVE, BehaviorControl.LOOK)
+                    .controls(BehaviorControl.MOVE)
                     .period(ZOMBIE_SHELTER_EVALUATION_PERIOD)
                     .build());
         }
@@ -434,6 +444,14 @@ public final class EntityTypeInitializer {
                                 )
                         ))
                         .priority(3)
+                        .controls(BehaviorControl.MOVE, BehaviorControl.LOOK, BehaviorControl.TARGET)
+                        .build())
+                .behavior(BehaviorImpl.builder()
+                        .executor(new MeleeAttackExecutor(
+                                MemoryTypes.NEAREST_VILLAGER, 0.1f, 40, true, 30, Math.sqrt(2.5), false
+                        ))
+                        .evaluator(new MemoryCheckNotEmptyEvaluator(MemoryTypes.NEAREST_VILLAGER))
+                        .priority(2)
                         .controls(BehaviorControl.MOVE, BehaviorControl.LOOK, BehaviorControl.TARGET)
                         .build())
                 .behavior(BehaviorImpl.builder()

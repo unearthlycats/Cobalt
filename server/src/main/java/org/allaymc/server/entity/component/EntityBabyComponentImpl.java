@@ -11,10 +11,10 @@ import org.allaymc.server.entity.component.event.CEntityLoadNBTEvent;
 import org.allaymc.server.entity.component.event.CEntitySaveNBTEvent;
 
 /**
- * {@code EntityBabyComponentImpl} stores an entity's baby flag and applies
- * explicit form changes to its scale and viewer state. NBT loading restores the
- * flag directly, while {@code setBaby} also sets half or full scale and
- * broadcasts the entity's updated state.
+ * {@code EntityBabyComponentImpl} stores an entity's baby flag and keeps its
+ * collision and rendered scale synchronized with that form. NBT loading
+ * restores the matching scale before spawn, while {@code setBaby} broadcasts
+ * explicit form changes to current viewers.
  *
  * @author daoge_cmd
  */
@@ -40,8 +40,8 @@ public class EntityBabyComponentImpl implements EntityBabyComponent {
 
     /**
      * {@code baby} records the current baby form and starts as {@code false}.
-     * Loading assigns this flag directly, whereas {@code setBaby} also updates
-     * scale and broadcasts state.
+     * Loading restores its scale before spawn, while {@code setBaby} also
+     * broadcasts explicit changes.
      */
     @Getter
     protected boolean baby;
@@ -67,13 +67,15 @@ public class EntityBabyComponentImpl implements EntityBabyComponent {
     }
 
     /**
-     * Restores a present boolean baby flag without changing scale or
-     * broadcasting. The listener leaves the current flag unchanged when the
-     * entry is absent or has another NBT type. This handler does not reconcile
-     * the loaded flag with scale.
+     * Restores a present boolean baby flag and synchronizes its physical and
+     * rendered scale before the entity is spawned. The listener leaves the
+     * current state unchanged when the entry is absent or has another NBT type.
      */
     @EventHandler
     protected void onLoadNBT(CEntityLoadNBTEvent event) {
-        event.getNbt().listenForBoolean(TAG_IS_BABY, v -> this.baby = v);
+        event.getNbt().listenForBoolean(TAG_IS_BABY, v -> {
+            this.baby = v;
+            baseComponent.setScale(v ? 0.5 : 1.0);
+        });
     }
 }

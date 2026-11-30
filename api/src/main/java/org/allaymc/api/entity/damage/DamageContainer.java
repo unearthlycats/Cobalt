@@ -15,10 +15,12 @@ import java.util.function.UnaryOperator;
 import static org.allaymc.api.entity.damage.DamageType.*;
 
 /**
- * {@code DamageContainer} carries the source, mutable damage amount, and
- * knockback settings for one damage attempt. The living-entity damage pipeline
- * and event listeners update the same instance, so callers must create a
- * separate container when another attempt needs independent values.
+ * {@code DamageContainer} carries the source, mutable damage amount, critical
+ * eligibility, and knockback settings for one damage attempt. The
+ * living-entity damage pipeline and event listeners update the same instance,
+ * so callers must create a separate container when another attempt needs
+ * independent values; attacks that must not inherit airborne critical scaling
+ * can disable that eligibility before submission.
  *
  * @author daoge_cmd
  */
@@ -74,6 +76,12 @@ public class DamageContainer {
      */
     @Setter
     protected boolean critical;
+    /**
+     * {@code criticalEligible} defaults to true; set it false to prevent
+     * physics from promoting this attempt to a critical hit.
+     */
+    @Setter
+    protected boolean criticalEligible = true;
     /**
      * {@code enchanted} enables the enchanted-hit action on the victim. The
      * attacker phase also sets this flag when it applies supported weapon

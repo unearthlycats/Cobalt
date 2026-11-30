@@ -33,6 +33,8 @@ import static org.allaymc.api.item.type.ItemTypes.AIR;
  * or unsuccessful placement paths resend the affected server block states.
  * Air-use events distinguish starting a sustained use from an immediate
  * right-click action.
+ * The unified {@code PlayerInteractEvent} is the first cancellable gate for block
+ * and air clicks; accepted clicks continue into the existing specialized events.
  *
  * <p>
  * Repeated block clicks are suppressed by a retained position pair and a
@@ -135,9 +137,11 @@ public class InventoryTransactionPacketProcessor extends PacketProcessor<Invento
      * server's resulting held item.
      *
      * <p>
-     * Block interaction and placement consult permissions and cancellable events,
-     * resending current block states on their specified rejection paths. Sustained
-     * air use stops before its completion event runs. Entity interaction tries the
+     * The unified interaction event runs before specialized block or item callbacks;
+     * cancellation resends predicted block positions and the final hand notification
+     * corrects inventory state. Block interaction and placement also consult their
+     * existing permissions and cancellable events. Sustained air use stops before its
+     * completion event runs. Entity interaction tries the
      * item before the target fallback, while normal dropping requires two actions
      * containing both supported source types. Effects already performed survive
      * later failures; early returns can bypass the final hand update, which clears
@@ -180,6 +184,24 @@ public class InventoryTransactionPacketProcessor extends PacketProcessor<Invento
                                 entity, clickBlockPos,
                                 clickPos, blockFace
                         );
+
+                        var interactEvent = new PlayerInteractEvent(
+                                entity,
+                                PlayerInteractEvent.Action.RIGHT_CLICK_BLOCK,
+                                itemInHand,
+                                interactInfo.getClickedBlock(),
+                                blockFace,
+                                clickPos
+                        );
+                        if (!interactEvent.call()) {
+                            // Restore both client-predicted positions and their water layers before aborting,
+                            // because the click can predict changes to either state.
+                            player.viewBlockUpdate(clickBlockPos, 0, dimension.getBlockState(clickBlockPos));
+                            player.viewBlockUpdate(clickBlockPos, 1, dimension.getBlockState(clickBlockPos, 1));
+                            player.viewBlockUpdate(placeBlockPos, 0, dimension.getBlockState(placeBlockPos));
+                            player.viewBlockUpdate(placeBlockPos, 1, dimension.getBlockState(placeBlockPos, 1));
+                            break;
+                        }
 
                         if (!player.canInteractWithBlocks()) {
                             // The client can predict changes at both the
@@ -245,6 +267,18 @@ public class InventoryTransactionPacketProcessor extends PacketProcessor<Invento
                         // the air click prevents a simultaneous sustained-use
                         // animation while block interaction is still active.
                         if (entity.isUsingItemOnBlock()) {
+                            break;
+                        }
+
+                        var interactEvent = new PlayerInteractEvent(
+                                entity,
+                                PlayerInteractEvent.Action.RIGHT_CLICK_AIR,
+                                itemInHand,
+                                null,
+                                null,
+                                null
+                        );
+                        if (!interactEvent.call()) {
                             break;
                         }
 

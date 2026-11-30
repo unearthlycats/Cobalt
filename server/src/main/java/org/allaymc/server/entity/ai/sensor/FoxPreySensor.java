@@ -3,64 +3,96 @@ package org.allaymc.server.entity.ai.sensor;
 import org.allaymc.api.entity.component.EntityBabyComponent;
 import org.allaymc.api.entity.ai.memory.MemoryTypes;
 import org.allaymc.api.entity.ai.sensor.Sensor;
+import org.allaymc.api.entity.interfaces.EntityItem;
 import org.allaymc.api.entity.interfaces.EntityIntelligent;
 import org.allaymc.api.entity.interfaces.EntityLiving;
 import org.allaymc.api.entity.type.EntityTypes;
+import org.allaymc.api.item.data.ItemTags;
 import org.joml.primitives.AABBd;
 
 /**
- * {@code FoxPreySensor} selects Bedrock fox prey through the dimension's local physics index: chickens, rabbits, cod,
- * salmon, tropical fish, and baby turtles outside water. The restricted prey set keeps fox hunting separate from
- * player awareness and prevents a generic melee target scan from making foxes attack unrelated entities.
+ * {@code FoxPreySensor} selects nearby living prey and edible dropped items for a Fox. It scans the local physics
+ * index and publishes one prey-first decision so hunting and foraging cannot compete for the same movement behavior.
  *
  * <p>
- * The sensor performs one bounded spatial query every ten behavior-group ticks, then rejects dead, distant, or
- * occluded candidates before choosing the nearest valid runtime ID. A scan with no prey clears {@code ATTACK_TARGET},
- * allowing the pounce executor to release its route and resume the fox's ambient roaming behavior.
+ * Chickens, rabbits, cod, salmon, tropical fish, and baby turtles on land are valid prey; line of sight and a
+ * six-block spherical distance bound reject unsuitable candidates. The nearest eligible prey takes precedence
+ * over food, preventing an item drop from diverting an active hunt. If no prey is visible, the nearest food-tagged
+ * item within eight blocks becomes the foraging target. A scan with neither clears both Fox target memories so the
+ * existing hunting behavior releases its controls and ambient roaming can resume.
  */
 public class FoxPreySensor implements Sensor {
 
     /**
-     * Horizontal and vertical prey sensing radius in blocks.
+     * Maximum prey sensing distance, in blocks.
      */
-    private static final double RANGE = 12;
+    private static final double PREY_RANGE = 6;
+    /**
+     * Squared prey radius shared by sensing and active-target validation.
+     */
+    private static final double PREY_RANGE_SQUARED = PREY_RANGE * PREY_RANGE;
+    /**
+     * Maximum food-search distance, in blocks.
+     */
+    private static final double FOOD_RANGE = 8;
     /**
      * Sensor refresh interval in behavior-group ticks.
      */
     private static final int PERIOD = 10;
 
     /**
-     * Finds the nearest visible supported prey in the local spatial region and replaces stale prey memory.
+     * Selects the nearest valid prey before considering edible dropped items, then replaces stale Fox target memories.
+     *
+     * <p>
+     * The broad physics-index query is bounded by the prey radius, while squared distance limits prey to a sphere.
+     * Food uses a shorter range and does not require line of sight because the existing route finder can approach
+     * items around obstacles. The two memories are mutually exclusive: combat always wins, and an empty scan clears
+     * both so an old entity ID cannot keep the behavior active.
      */
     @Override
     public void sense(EntityIntelligent fox) {
         var location = fox.getLocation();
         var bounds = new AABBd(
-                location.x() - RANGE, location.y() - RANGE, location.z() - RANGE,
-                location.x() + RANGE, location.y() + RANGE, location.z() + RANGE
+                location.x() - PREY_RANGE, location.y() - PREY_RANGE, location.z() - PREY_RANGE,
+                location.x() + PREY_RANGE, location.y() + PREY_RANGE, location.z() + PREY_RANGE
         );
         EntityLiving nearest = null;
-        double nearestDistanceSquared = RANGE * RANGE;
+        double nearestDistanceSquared = PREY_RANGE_SQUARED;
+        EntityItem nearestFood = null;
+        double nearestFoodDistanceSquared = FOOD_RANGE * FOOD_RANGE;
         for (var candidate : fox.getDimension().getEntityManager().getPhysicsService()
                 .computeCollidingEntities(bounds)) {
-            if (!(candidate instanceof EntityLiving living)
-                    || candidate.isDead()
-                    || candidate.getDimension() != fox.getDimension()
-                    || !isPrey(candidate)) {
+            if (candidate.isDead() || candidate.getDimension() != fox.getDimension()) {
                 continue;
             }
             double distanceSquared = location.distanceSquared(candidate.getLocation());
-            if (distanceSquared >= nearestDistanceSquared
-                    || !EntityPerception.hasLineOfSight(fox, candidate)) {
-                continue;
+            if (candidate instanceof EntityLiving living
+                    && isPrey(candidate)
+                    && distanceSquared < nearestDistanceSquared
+                    && EntityPerception.hasLineOfSight(fox, candidate)) {
+                nearestDistanceSquared = distanceSquared;
+                nearest = living;
+            } else if (candidate instanceof EntityItem item
+                    && isFood(item)
+                    && distanceSquared < nearestFoodDistanceSquared) {
+                nearestFoodDistanceSquared = distanceSquared;
+                nearestFood = item;
             }
-            nearestDistanceSquared = distanceSquared;
-            nearest = living;
         }
-        fox.getMemoryStorage().put(
-                MemoryTypes.ATTACK_TARGET,
-                nearest == null ? null : nearest.getRuntimeId()
+        var memory = fox.getMemoryStorage();
+        memory.put(MemoryTypes.ATTACK_TARGET, nearest == null ? null : nearest.getRuntimeId());
+        memory.put(
+                MemoryTypes.FOX_FOOD_TARGET,
+                nearest == null && nearestFood != null ? nearestFood.getRuntimeId() : null
         );
+    }
+
+    /**
+     * Returns whether a candidate remains strictly inside the sensor's six-block spherical prey radius.
+     * {@code FoxPounceExecutor} uses the same boundary between scans so stale memory cannot extend pursuit.
+     */
+    public static boolean isWithinPreyRange(EntityIntelligent fox, org.allaymc.api.entity.Entity candidate) {
+        return fox.getLocation().distanceSquared(candidate.getLocation()) < PREY_RANGE_SQUARED;
     }
 
     /**
@@ -82,7 +114,17 @@ public class FoxPreySensor implements Sensor {
     }
 
     /**
-     * Returns the interval between local prey scans.
+     * Returns whether a dropped item has a positive stack count and the food tag.
+     */
+    private static boolean isFood(EntityItem item) {
+        var stack = item.getItemStack();
+        return stack != null
+                && stack.getCount() > 0
+                && stack.getItemType().hasItemTag(ItemTags.IS_FOOD);
+    }
+
+    /**
+     * Returns the behavior-group tick interval between prey and food scans.
      */
     @Override
     public int getPeriod() {

@@ -8,10 +8,11 @@ import org.allaymc.server.component.ComponentProvider;
 import java.util.List;
 
 /**
- * {@code EntityWitherSkeletonIntelligentImpl} preserves the typed Wither
- * Skeleton contract and installs Allay intelligent-mob components.
+ * {@code EntityWitherSkeletonIntelligentImpl} preserves the typed Wither Skeleton API while inheriting equipment-
+ * container delegation from the shared humanlike intelligent-mob implementation. Its blueprint supplies living,
+ * undead, physics, AI, head-yaw, and equipment components for spawn presentation and melee behavior.
  */
-public class EntityWitherSkeletonIntelligentImpl extends EntityIntelligentMobImpl implements EntityWitherSkeleton {
+public class EntityWitherSkeletonIntelligentImpl extends EntityHumanLikeIntelligentMobImpl implements EntityWitherSkeleton {
 
     /**
      * Creates an unwired Wither Skeleton implementation for blueprint construction.

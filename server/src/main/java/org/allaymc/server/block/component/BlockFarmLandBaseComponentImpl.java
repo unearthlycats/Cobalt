@@ -102,8 +102,8 @@ public class BlockFarmLandBaseComponentImpl extends BlockBaseComponentImpl {
 
     /**
      * Attempts trample conversion when fall distance and entity size qualify. Players
-     * bypass the size test, and cancellation of {@code EntityTrampleFarmlandEvent}
-     * prevents replacement of the farmland with dirt.
+     * bypass the size test, and both the unified physical-interaction event and
+     * {@code EntityTrampleFarmlandEvent} can prevent replacement with dirt.
      */
     @Override
     public void onEntityFallOn(Entity entity, Block block) {
@@ -118,6 +118,9 @@ public class BlockFarmLandBaseComponentImpl extends BlockBaseComponentImpl {
             var width = aabb.maxX() - aabb.minX();
             var height = aabb.maxY() - aabb.minY();
             if (entity instanceof EntityPlayer || (width * width * height) > 0.512f) {
+                if (!allowPlayerPhysicalInteraction(block, entity)) {
+                    return;
+                }
                 var event = new EntityTrampleFarmlandEvent(entity, block);
                 if (event.call()) {
                     block.getDimension().setBlockState(block.getPosition(), BlockTypes.DIRT.getDefaultState());

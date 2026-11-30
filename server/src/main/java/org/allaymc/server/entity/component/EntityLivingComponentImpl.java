@@ -29,7 +29,9 @@ import org.allaymc.api.eventbus.event.entity.*;
 import org.allaymc.api.item.ItemStack;
 import org.allaymc.api.item.enchantment.EnchantmentTypes;
 import org.allaymc.api.item.interfaces.ItemAirStack;
+import org.allaymc.api.item.type.ItemTypes;
 import org.allaymc.api.math.MathUtils;
+import org.allaymc.api.entity.type.EntityTypes;
 import org.allaymc.api.world.gamerule.GameRule;
 import org.allaymc.api.world.particle.SimpleParticle;
 import org.allaymc.server.component.ComponentClass;
@@ -46,6 +48,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.SplittableRandom;
 
 import static java.lang.Math.max;
 import static java.lang.Math.min;
@@ -544,7 +547,8 @@ public class EntityLivingComponentImpl implements EntityLivingComponent {
      * armor and health processing.
      *
      * <p> An attacker with physics replaces the container's critical flag
-     * using its current critical-attack eligibility. The final critical
+     * using its current critical-attack eligibility unless the container
+     * disables critical eligibility for this attempt. The final critical
      * multiplier follows the other attacker damage changes; enchanted flags
      * also control later hit particles, so these mutations influence both
      * damage and viewer presentation.
@@ -588,7 +592,7 @@ public class EntityLivingComponentImpl implements EntityLivingComponent {
             }
 
             if (attacker instanceof EntityPhysicsComponent component) {
-                damage.setCritical(component.canCriticalAttack());
+                damage.setCritical(damage.isCriticalEligible() && component.canCriticalAttack());
             }
         }
 
@@ -1089,6 +1093,24 @@ public class EntityLivingComponentImpl implements EntityLivingComponent {
      */
     protected boolean hasDeadTimer() {
         return true;
+    }
+
+    /**
+     * Adds an Iron Golem's vanilla iron and poppy drops once to the shared
+     * entity drop accumulator. The ranges use a runtime-ID seed so identical
+     * Golems do not share a random stream, while other entity types add no
+     * species drop through this handler.
+     *
+     * @param event mutable death-drop accumulator
+     */
+    @EventHandler
+    protected void onEntitySpeciesDrop(CEntityGetDropEvent event) {
+        if (thisEntity.getEntityType() != EntityTypes.IRON_GOLEM) {
+            return;
+        }
+        var random = new SplittableRandom(thisEntity.getRuntimeId());
+        event.getDrops().add(ItemTypes.IRON_INGOT.createItemStack(random.nextInt(3, 6)));
+        event.getDrops().add(ItemTypes.POPPY.createItemStack(1));
     }
 
     /**

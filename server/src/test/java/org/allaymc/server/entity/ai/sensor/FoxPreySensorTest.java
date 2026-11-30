@@ -4,9 +4,14 @@ import org.allaymc.api.entity.ai.memory.MemoryStorage;
 import org.allaymc.api.entity.ai.memory.MemoryTypes;
 import org.allaymc.api.entity.component.EntityBabyComponent;
 import org.allaymc.api.entity.interfaces.EntityIntelligent;
+import org.allaymc.api.entity.interfaces.EntityItem;
 import org.allaymc.api.entity.interfaces.EntityLiving;
 import org.allaymc.api.entity.type.EntityType;
 import org.allaymc.api.entity.type.EntityTypes;
+import org.allaymc.api.item.ItemStack;
+import org.allaymc.api.item.data.ItemTags;
+import org.allaymc.api.item.type.ItemType;
+import org.allaymc.api.item.type.ItemTypes;
 import org.allaymc.api.math.location.Location3d;
 import org.allaymc.api.world.Dimension;
 import org.allaymc.api.world.manager.EntityManager;
@@ -33,12 +38,14 @@ import static org.mockito.Mockito.withSettings;
 class FoxPreySensorTest {
 
     /**
-     * Selects fish species as prey and accepts only baby turtles outside water.
+     * Selects chickens, rabbits, supported fish, and only baby turtles outside water.
      * Adult and aquatic turtles must not replace the fox's attack target.
      */
     @Test
     void selectsBedrockPreyAndFiltersTurtles() {
         var fixture = new Fixture();
+        var chicken = prey(EntityTypes.CHICKEN, 8L, fixture.dimension, false, false);
+        var rabbit = prey(EntityTypes.RABBIT, 9L, fixture.dimension, false, false);
         var cod = prey(EntityTypes.COD, 10L, fixture.dimension, false, false);
         var salmon = prey(EntityTypes.SALMON, 11L, fixture.dimension, false, false);
         var tropicalFish = prey(EntityTypes.TROPICALFISH, 12L, fixture.dimension, false, false);
@@ -47,6 +54,8 @@ class FoxPreySensorTest {
         var landBabyTurtle = prey(EntityTypes.TURTLE, 15L, fixture.dimension, true, false);
         when(fixture.physics.computeCollidingEntities(any(AABBdc.class)))
                 .thenReturn(
+                        List.of(chicken),
+                        List.of(rabbit),
                         List.of(cod),
                         List.of(salmon),
                         List.of(tropicalFish),
@@ -56,15 +65,70 @@ class FoxPreySensorTest {
                 );
 
         var sensor = new FoxPreySensor();
-        for (int scan = 0; scan < 6; scan++) {
+        for (int scan = 0; scan < 8; scan++) {
             sensor.sense(fixture.fox);
         }
 
+        verify(fixture.memory).put(MemoryTypes.ATTACK_TARGET, 8L);
+        verify(fixture.memory).put(MemoryTypes.ATTACK_TARGET, 9L);
         verify(fixture.memory).put(MemoryTypes.ATTACK_TARGET, 10L);
         verify(fixture.memory).put(MemoryTypes.ATTACK_TARGET, 11L);
         verify(fixture.memory).put(MemoryTypes.ATTACK_TARGET, 12L);
         verify(fixture.memory).put(MemoryTypes.ATTACK_TARGET, 15L);
         verify(fixture.memory, times(2)).put(MemoryTypes.ATTACK_TARGET, null);
+    }
+
+    /**
+     * Finds visible prey inside six blocks and gives it precedence over closer dropped food.
+     * A prey entity beyond that radius must not become the next attack target.
+     */
+    @Test
+    void detectsNearbyPreyAndPrioritizesItOverFood() {
+        var fixture = new Fixture();
+        var nearbyChicken = prey(EntityTypes.CHICKEN, 20L, fixture.dimension, false, false);
+        when(nearbyChicken.getLocation()).thenReturn(new Location3d(5.9, 0, 0, fixture.dimension));
+        var nearbyFood = foodItem(21L, fixture.dimension, new Location3d(1, 0, 0, fixture.dimension));
+        when(fixture.physics.computeCollidingEntities(any(AABBdc.class)))
+                .thenReturn(List.of(nearbyFood, nearbyChicken));
+
+        var sensor = new FoxPreySensor();
+        sensor.sense(fixture.fox);
+
+        verify(fixture.memory).put(MemoryTypes.ATTACK_TARGET, 20L);
+        verify(fixture.memory).put(MemoryTypes.FOX_FOOD_TARGET, null);
+
+        var outsideChicken = prey(EntityTypes.CHICKEN, 22L, fixture.dimension, false, false);
+        when(outsideChicken.getLocation()).thenReturn(new Location3d(6.1, 0, 0, fixture.dimension));
+        when(fixture.physics.computeCollidingEntities(any(AABBdc.class))).thenReturn(List.of(outsideChicken));
+        sensor.sense(fixture.fox);
+
+        verify(fixture.memory).put(MemoryTypes.ATTACK_TARGET, null);
+    }
+
+    /**
+     * Selects an edible drop only after the scan finds no valid prey.
+     * This keeps foraging available without letting food divert a Fox from a hunt.
+     */
+    @Test
+    void selectsFoodWhenNoPreyIsAvailable() {
+        var fixture = new Fixture();
+        var food = foodItem(30L, fixture.dimension, new Location3d(3, 0, 0, fixture.dimension));
+        when(fixture.physics.computeCollidingEntities(any(AABBdc.class))).thenReturn(List.of(food));
+
+        new FoxPreySensor().sense(fixture.fox);
+
+        verify(fixture.memory).put(MemoryTypes.ATTACK_TARGET, null);
+        verify(fixture.memory).put(MemoryTypes.FOX_FOOD_TARGET, 30L);
+    }
+
+    /**
+     * Confirms both raw and cooked Chicken meat expose the food tag used by Fox sensing and consumption.
+     * This guards the production item registry rather than relying only on mocked food types.
+     */
+    @Test
+    void chickenMeatIsRegisteredAsFood() {
+        org.junit.jupiter.api.Assertions.assertTrue(ItemTypes.CHICKEN.hasItemTag(ItemTags.IS_FOOD));
+        org.junit.jupiter.api.Assertions.assertTrue(ItemTypes.COOKED_CHICKEN.hasItemTag(ItemTags.IS_FOOD));
     }
 
     /**
@@ -92,6 +156,24 @@ class FoxPreySensorTest {
         when(candidate.isDead()).thenReturn(false);
         when(candidate.isTouchingWater()).thenReturn(touchingWater);
         return candidate;
+    }
+
+    /**
+     * Creates a live dropped stack carrying the food tag for target-selection tests.
+     */
+    private static EntityItem foodItem(long runtimeId, Dimension dimension, Location3d location) {
+        var item = mock(EntityItem.class);
+        var stack = mock(ItemStack.class);
+        var type = mock(ItemType.class);
+        when(item.getRuntimeId()).thenReturn(runtimeId);
+        when(item.getDimension()).thenReturn(dimension);
+        when(item.getLocation()).thenReturn(location);
+        when(item.isDead()).thenReturn(false);
+        when(item.getItemStack()).thenReturn(stack);
+        when(stack.getCount()).thenReturn(2);
+        when(stack.getItemType()).thenReturn(type);
+        when(type.hasItemTag(ItemTags.IS_FOOD)).thenReturn(true);
+        return item;
     }
 
     /**
