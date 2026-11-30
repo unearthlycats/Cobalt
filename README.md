@@ -29,6 +29,10 @@ The next-generation Minecraft: Bedrock Edition server software aims to be reliab
 Allay is a third-party server software for Minecraft: Bedrock Edition written from scratch, with the goal of being
 reliable, fast and feature-rich.
 
+## 🎯 Goals of Cobalt?
+
+My goal is to build a high-performance server core designed for production servers in demanding genres like anarchy.
+
 ## 🎯 Why Allay?
 
 - **Fast**: Allay is very fast. Compared to almost all other server software, Allay is far more performant in almost all aspects. The written from
