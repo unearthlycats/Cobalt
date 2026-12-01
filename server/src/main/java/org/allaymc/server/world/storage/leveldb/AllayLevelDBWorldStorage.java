@@ -7,6 +7,7 @@ import io.netty.buffer.Unpooled;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import lombok.extern.slf4j.Slf4j;
 import org.allaymc.api.entity.Entity;
+import org.allaymc.api.math.MathUtils;
 import org.allaymc.api.server.Server;
 import org.allaymc.api.utils.AllayNBTUtils;
 import org.allaymc.api.utils.NBTIO;
@@ -41,6 +42,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -57,7 +59,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * chunk objects, and entity requests retain their maps until serialization;
  * callers must keep those objects stable during saving. Repeated batched entity
  * writes for one chunk replace the earlier request so the final digest does not
- * leave intermediate actors behind.
+ * leave intermediate actors behind. Allay-owned actor-owner keys identify the
+ * digest responsible for each actor record, preventing an old chunk reference
+ * from deleting an entity already saved under a newer chunk. A semaphore
+ * serializes actor reads and writes while allowing asynchronous completion to
+ * release the permit from its worker thread.
  *
  * <p>
  * Completion and recovery have implementation limitations: batched chunk
@@ -133,10 +139,10 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
      */
     private final Lock batchLock;
     /**
-     * Serializes actor-record replacements so asynchronous writes cannot
-     * commit an older chunk digest after a newer replacement.
+     * The permit serializes actor reads and replacements. A semaphore allows
+     * async completion to release it on a different worker thread.
      */
-    private final Lock entityWriteLock;
+    private final Semaphore entityWriteLock;
     /**
      * {@code batchMode} selects deferred chunk writes and synchronous entity
      * requests while a batch accumulates. Admission and flushing access this
@@ -188,7 +194,7 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
         this.batchChunks = new ArrayDeque<>();
         this.batchEntityRequests = new LinkedHashMap<>();
         this.batchLock = new ReentrantLock();
-        this.entityWriteLock = new ReentrantLock();
+        this.entityWriteLock = new Semaphore(1);
         this.batchMode = false;
     }
 
@@ -362,7 +368,7 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
     @Override
     public void flushBatchWrite() {
         batchLock.lock();
-        entityWriteLock.lock();
+        entityWriteLock.acquireUninterruptibly();
         try {
             // Holding the admission lock while leaving batch mode and draining both
             // queues keeps later requests from being appended to the batch being
@@ -374,8 +380,15 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
                 while ((chunk = batchChunks.poll()) != null) {
                     addChunkToBatch(chunk, writeBatch);
                 }
+                var retainedEntityIds = new HashSet<Long>();
                 for (var req : batchEntityRequests.values()) {
-                    addEntitiesToBatch(req.chunkX(), req.chunkZ(), req.dimensionType(), req.entities(), writeBatch);
+                    retainedEntityIds.addAll(req.entities().keySet());
+                }
+                for (var req : batchEntityRequests.values()) {
+                    addEntitiesToBatch(
+                            req.chunkX(), req.chunkZ(), req.dimensionType(),
+                            req.entities(), retainedEntityIds, writeBatch
+                    );
                 }
                 // The replacement batch already contains entity bytes, so
                 // queued references are discarded before submission; a database
@@ -389,7 +402,7 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
                 throw new WorldStorageException(e);
             }
         } finally {
-            entityWriteLock.unlock();
+            entityWriteLock.release();
             batchLock.unlock();
         }
     }
@@ -571,33 +584,47 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
      * objects are serialized during this call.
      *
      * <p>
-     * The previous digest identifies actor records to delete before replacement
-     * records and the new digest are added to the same batch. An empty map
-     * therefore removes prior actors while retaining an empty digest. The
-     * caller must submit this batch, and must avoid competing replacements for
-     * the same chunk outside the batch admission protocol.
+     * The previous digest identifies actor records to consider for deletion,
+     * but ownership metadata protects records referenced by a newer chunk.
+     * Batched incoming IDs are retained even when another replacement in the
+     * same batch removes their former owner. The caller must submit this batch.
      */
-    private void addEntitiesToBatch(int chunkX, int chunkZ, DimensionType dimensionType, Map<Long, Entity> entities, WriteBatch writeBatch) {
+    private void addEntitiesToBatch(
+            int chunkX,
+            int chunkZ,
+            DimensionType dimensionType,
+            Map<Long, Entity> entities,
+            Set<Long> retainedEntityIds,
+            WriteBatch writeBatch
+    ) {
         var idsBuf = ByteBufAllocator.DEFAULT.buffer();
         try {
             var idsKey = LevelDBKey.createEntityIdsKey(chunkX, chunkZ, dimensionType);
 
-            // Remove actors named by the old digest before adding replacement actors and
-            // their digest to this same batch, keeping the stored index and records aligned.
+            // Only the recorded owner may delete an actor record; another chunk
+            // can still reference the same global actor key during migration.
             var oldIds = this.db.get(idsKey);
             if (oldIds != null) {
                 var oldIdsBuf = Unpooled.wrappedBuffer(oldIds);
                 for (int i = 0; i < oldIds.length; i += Long.BYTES) {
-                    writeBatch.delete(LevelDBKey.indexEntity(oldIdsBuf.readLongLE()));
+                    var id = oldIdsBuf.readLongLE();
+                    var ownerKey = LevelDBKey.indexEntityOwner(id);
+                    var owner = this.db.get(ownerKey);
+                    if (!retainedEntityIds.contains(id) && owner != null && Arrays.equals(owner, idsKey)) {
+                        writeBatch.delete(LevelDBKey.indexEntity(id));
+                        writeBatch.delete(ownerKey);
+                    }
                 }
             }
 
             for (var entry : entities.entrySet()) {
                 idsBuf.writeLongLE(entry.getKey());
                 writeBatch.put(LevelDBKey.indexEntity(entry.getKey()), AllayNBTUtils.nbtToBytesLE(entry.getValue().saveNBT()));
+                writeBatch.put(LevelDBKey.indexEntityOwner(entry.getKey()), idsKey);
             }
 
             writeBatch.put(idsKey, ByteBufUtil.getBytes(idsBuf));
+            writeBatch.delete(LevelDBKey.ENTITIES.createKey(chunkX, chunkZ, dimensionType));
         } finally {
             // The digest bytes have been copied into the write batch or
             // serialization has failed; release the temporary buffer without
@@ -631,67 +658,155 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
      * actor set.
      *
      * <p>
-     * Missing actor records and unsupported entity types are skipped
-     * individually. Returned keys come from each reconstructed entity's unique
-     * identifier, rather than blindly reusing the digest entry, so the result
-     * follows the identifier in entity NBT. Other decoding failures propagate
-     * to the caller; the asynchronous wrapper applies its own empty-result
-     * recovery.
+     * Actor IDs in chunk digests refer to global records, so a stale digest can
+     * otherwise load an entity twice or delete data owned by a newer chunk. This
+     * method holds the entity-write permit while it checks ownership, decodes
+     * actor data, and repairs indexes. Owner-mismatched references are pruned;
+     * valid legacy entries claim an owner, and valid actors whose positions
+     * disagree with their old digest are moved to the position-derived digest.
+     * The destination update and owner change share a batch, and source repair
+     * completes before the permit is released. Undecodable data and database
+     * repair failures propagate to the caller.
      */
     @Override
     public Map<Long, Entity> readEntitiesSync(int chunkX, int chunkZ, DimensionType dimensionType) {
-        var ids = this.db.get(LevelDBKey.createEntityIdsKey(chunkX, chunkZ, dimensionType));
-        if (ids == null) {
-            // Only an absent digest selects legacy storage; an existing empty digest
-            // must remain empty instead of resurrecting entities from an older record.
-            return readEntitiesOldSync(chunkX, chunkZ, dimensionType);
-        }
-
-        var map = new Long2ObjectOpenHashMap<Entity>();
-        var repairedIds = new ArrayList<Long>();
-        var idsBuf = Unpooled.wrappedBuffer(ids);
-        for (var i = 0; i < ids.length; i += Long.BYTES) {
-            var id = idsBuf.readLongLE();
-            var nbt = this.db.get(LevelDBKey.indexEntity(id));
-            if (nbt == null) {
-                // A stale or interrupted replacement can leave a digest ID
-                // without an actor record. It is not safe to recover that
-                // entity, but retaining the remaining valid IDs repairs the
-                // chunk index without deleting other actors or player data.
-                log.warn("Removing stale entity index id {} from chunk ({}, {})", id, chunkX, chunkZ);
-                continue;
+        entityWriteLock.acquireUninterruptibly();
+        try {
+            var idsKey = LevelDBKey.createEntityIdsKey(chunkX, chunkZ, dimensionType);
+            var ids = this.db.get(idsKey);
+            if (ids == null) {
+                // Only an absent digest selects legacy storage; an existing empty digest
+                // must remain empty instead of resurrecting entities from an older record.
+                return readEntitiesOldSync(chunkX, chunkZ, dimensionType);
             }
 
-            var entity = NBTIO.getAPI().fromEntityNBT(world.getDimension(dimensionType), AllayNBTUtils.bytesToNbtLE(nbt));
-            if (entity == null) {
-                // Unsupported entity NBT has no runtime instance; omit that actor while
-                // retaining other entities reconstructed from the same stored chunk.
-                log.error("Failed to load entity from NBT {} in chunk ({}, {})", nbt, chunkX, chunkZ);
-                continue;
-            }
-
-            map.put(entity.getUniqueId().getLeastSignificantBits(), entity);
-            repairedIds.add(entity.getUniqueId().getLeastSignificantBits());
-        }
-
-        if (repairedIds.size() != ids.length / Long.BYTES) {
-            var repairedBuf = ByteBufAllocator.DEFAULT.buffer(repairedIds.size() * Long.BYTES);
-            try {
-                for (var id : repairedIds) {
-                    repairedBuf.writeLongLE(id);
+            var map = new Long2ObjectOpenHashMap<Entity>();
+            var repairedIds = new ArrayList<Long>();
+            var ownerlessIds = new ArrayList<Long>();
+            var idsBuf = Unpooled.wrappedBuffer(ids);
+            for (var i = 0; i < ids.length; i += Long.BYTES) {
+                var id = idsBuf.readLongLE();
+                var owner = this.db.get(LevelDBKey.indexEntityOwner(id));
+                if (owner != null && !Arrays.equals(owner, idsKey)) {
+                    // This digest is an obsolete duplicate; keep the actor in its
+                    // recorded owner and repair only this chunk's reference.
+                    log.warn("Removing misplaced entity index id {} from chunk ({}, {})", id, chunkX, chunkZ);
+                    continue;
                 }
-                this.db.put(
-                        LevelDBKey.createEntityIdsKey(chunkX, chunkZ, dimensionType),
-                        ByteBufUtil.getBytes(repairedBuf)
-                );
-            } catch (RuntimeException e) {
-                log.error("Failed to repair stale entity index in chunk ({}, {})", chunkX, chunkZ, e);
-            } finally {
-                repairedBuf.release();
-            }
-        }
 
-        return map;
+                var nbt = this.db.get(LevelDBKey.indexEntity(id));
+                if (nbt == null) {
+                    // A digest without a global actor record cannot restore an entity.
+                    log.warn("Removing stale entity index id {} from chunk ({}, {})", id, chunkX, chunkZ);
+                    continue;
+                }
+
+                var entity = NBTIO.getAPI().fromEntityNBT(world.getDimension(dimensionType), AllayNBTUtils.bytesToNbtLE(nbt));
+                if (entity == null) {
+                    // Unsupported entity NBT has no runtime instance; omit that actor while
+                    // retaining other entities reconstructed from the same stored chunk.
+                    log.error("Failed to load entity from NBT {} in chunk ({}, {})", nbt, chunkX, chunkZ);
+                    continue;
+                }
+
+                var location = entity.getLocation();
+                if (entity.getUniqueId().getLeastSignificantBits() != id ||
+                    MathUtils.blockToChunk(location.x()) != chunkX ||
+                    MathUtils.blockToChunk(location.z()) != chunkZ) {
+                    if (entity.getUniqueId().getLeastSignificantBits() == id) {
+                        var targetChunkX = MathUtils.blockToChunk(location.x());
+                        var targetChunkZ = MathUtils.blockToChunk(location.z());
+                        // Older saves can place a valid actor under a digest chosen
+                        // by truncation; move its index instead of orphaning its NBT.
+                        log.warn(
+                                "Moving misplaced entity index id {} from chunk ({}, {}) to ({}, {})",
+                                id, chunkX, chunkZ, targetChunkX, targetChunkZ
+                        );
+                        moveEntityIndex(id, targetChunkX, targetChunkZ, dimensionType);
+                        map.put(id, entity);
+                    } else {
+                        // A digest must not redirect an actor whose NBT carries a
+                        // different persistent identity.
+                        log.warn("Removing misplaced entity index id {} from chunk ({}, {})", id, chunkX, chunkZ);
+                    }
+                    continue;
+                }
+
+                map.put(id, entity);
+                repairedIds.add(id);
+                if (owner == null) {
+                    ownerlessIds.add(id);
+                }
+            }
+
+            if (repairedIds.size() != ids.length / Long.BYTES || !ownerlessIds.isEmpty()) {
+                var repairedBuf = ByteBufAllocator.DEFAULT.buffer(repairedIds.size() * Long.BYTES);
+                try (var writeBatch = this.db.createWriteBatch()) {
+                    for (var id : repairedIds) {
+                        repairedBuf.writeLongLE(id);
+                    }
+                    for (var id : ownerlessIds) {
+                        writeBatch.put(LevelDBKey.indexEntityOwner(id), idsKey);
+                    }
+                    if (repairedIds.size() != ids.length / Long.BYTES) {
+                        writeBatch.put(idsKey, ByteBufUtil.getBytes(repairedBuf));
+                    }
+                    this.db.write(writeBatch);
+                } catch (IOException e) {
+                    throw new WorldStorageException(e);
+                } finally {
+                    repairedBuf.release();
+                }
+            }
+
+            return map;
+        } finally {
+            entityWriteLock.release();
+        }
+    }
+
+    /**
+     * Moves one actor reference to the chunk containing its serialized position.
+     * The caller holds {@code entityWriteLock}, so target-digest merging and the
+     * owner update cannot race another actor replacement. Existing destination
+     * entries are preserved, and duplicate copies of this identifier collapse
+     * to one digest entry before the shared owner key is changed in the same
+     * database batch. This repair runs only after a legacy or inconsistent
+     * digest disagrees with the actor's serialized horizontal coordinates.
+     */
+    private void moveEntityIndex(long entityId, int targetChunkX, int targetChunkZ, DimensionType dimensionType) {
+        var targetIdsKey = LevelDBKey.createEntityIdsKey(targetChunkX, targetChunkZ, dimensionType);
+        var targetIds = this.db.get(targetIdsKey);
+        var targetIdsBuf = ByteBufAllocator.DEFAULT.buffer((targetIds == null ? 0 : targetIds.length) + Long.BYTES);
+        try {
+            boolean alreadyPresent = false;
+            if (targetIds != null) {
+                var existingIds = Unpooled.wrappedBuffer(targetIds);
+                for (int i = 0; i < targetIds.length; i += Long.BYTES) {
+                    var existingId = existingIds.readLongLE();
+                    if (existingId == entityId) {
+                        if (alreadyPresent) {
+                            continue;
+                        }
+                        alreadyPresent = true;
+                    }
+                    targetIdsBuf.writeLongLE(existingId);
+                }
+            }
+            if (!alreadyPresent) {
+                targetIdsBuf.writeLongLE(entityId);
+            }
+
+            try (var writeBatch = this.db.createWriteBatch()) {
+                writeBatch.put(targetIdsKey, ByteBufUtil.getBytes(targetIdsBuf));
+                writeBatch.put(LevelDBKey.indexEntityOwner(entityId), targetIdsKey);
+                this.db.write(writeBatch);
+            } catch (IOException e) {
+                throw new WorldStorageException(e);
+            }
+        } finally {
+            targetIdsBuf.release();
+        }
     }
 
     /**
@@ -735,60 +850,45 @@ public class AllayLevelDBWorldStorage implements WorldStorage {
 
     /**
      * Builds a complete actor replacement using the supplied persistent
-     * identifier mapping. Entity NBT is captured on the calling thread before
-     * the optional asynchronous database write begins.
+     * identifier mapping. Entity NBT and owner metadata are captured on the
+     * calling thread before the optional asynchronous database write begins.
      *
      * <p>
-     * The old digest supplies actor keys to delete, and the replacement actor
-     * records and digest share one write batch. The batch is closed when this
-     * method returns, including after asynchronous submission. The configured
+     * The old digest supplies actor keys to consider for deletion, but an actor
+     * record is deleted only when its ownership key still names this digest.
+     * Replacement actor records, ownership metadata, and the digest share one
+     * write batch. The batch is closed when this method returns, including after
+     * asynchronous submission. The configured
      * HiveMC LevelDB 1.1.0 batch implementation has a no-op {@code close()}, so
      * that close does not invalidate the submitted records.
-     * No lock here serializes competing replacements of the same chunk; callers
-     * must provide that ordering.
+     * The entity-write permit serializes this replacement with other actor
+     * reads and writes until the asynchronous database operation completes.
+     * Callers must still keep the supplied entity map stable until this method
+     * finishes serializing it on the calling thread.
      */
     protected CompletableFuture<Void> writeEntities0(int chunkX, int chunkZ, DimensionType dimensionType, Map<Long, Entity> entities, boolean asyncWrite) {
-        entityWriteLock.lock();
-        var idsBuf = ByteBufAllocator.DEFAULT.buffer();
-        try (var writeBatch = this.db.createWriteBatch()) {
-            var idsKey = LevelDBKey.createEntityIdsKey(chunkX, chunkZ, dimensionType);
-
-            // Remove actors named by the old digest before adding replacement actors and
-            // their digest to this same batch, keeping the stored index and records aligned.
-            var oldIds = this.db.get(idsKey);
-            if (oldIds != null) {
-                var oldIdsBuf = Unpooled.wrappedBuffer(oldIds);
-                for (var i = 0; i < oldIds.length; i += Long.BYTES) {
-                    writeBatch.delete(LevelDBKey.indexEntity(oldIdsBuf.readLongLE()));
+        entityWriteLock.acquireUninterruptibly();
+        boolean permitReleaseTransferred = false;
+        try {
+            try (var writeBatch = this.db.createWriteBatch()) {
+                addEntitiesToBatch(chunkX, chunkZ, dimensionType, entities, entities.keySet(), writeBatch);
+                // Entity NBT and digest bytes are already captured before
+                // submission. The configured LevelDB batch close is a no-op,
+                // preserving these records for asynchronous consumption.
+                var future = handleEntitiesWriteBatch(chunkX, chunkZ, writeBatch, asyncWrite);
+                if (asyncWrite) {
+                    var completion = future.whenComplete((ignored, failure) -> entityWriteLock.release());
+                    permitReleaseTransferred = true;
+                    return completion;
                 }
+                return future;
             }
-
-            for (var entry : entities.entrySet()) {
-                var entity = entry.getValue();
-                idsBuf.writeLongLE(entry.getKey());
-                writeBatch.put(LevelDBKey.indexEntity(entry.getKey()), AllayNBTUtils.nbtToBytesLE(entity.saveNBT()));
-            }
-
-            writeBatch.put(idsKey, ByteBufUtil.getBytes(idsBuf));
-            // Entity NBT and digest bytes are already captured before
-            // submission. The configured LevelDB batch close is a no-op,
-            // preserving these records for asynchronous consumption.
-            var future = handleEntitiesWriteBatch(chunkX, chunkZ, writeBatch, asyncWrite);
-            if (asyncWrite) {
-                return future.whenComplete((ignored, failure) -> entityWriteLock.unlock());
-            }
-            entityWriteLock.unlock();
-            return future;
         } catch (IOException e) {
-            entityWriteLock.unlock();
             throw new WorldStorageException(e);
-        } catch (RuntimeException e) {
-            entityWriteLock.unlock();
-            throw e;
         } finally {
-            // The batch owns a copied digest array, so the temporary buffer can be
-            // released even while an asynchronously submitted database write is pending.
-            idsBuf.release();
+            if (!permitReleaseTransferred) {
+                entityWriteLock.release();
+            }
         }
     }
 

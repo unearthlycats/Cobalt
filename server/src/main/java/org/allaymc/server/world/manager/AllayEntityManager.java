@@ -1,6 +1,5 @@
 package org.allaymc.server.world.manager;
 
-import io.netty.util.internal.PlatformDependent;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import lombok.extern.slf4j.Slf4j;
 import org.allaymc.api.entity.Entity;
@@ -10,6 +9,7 @@ import org.allaymc.api.entity.component.EntitySleepableComponent;
 import org.allaymc.api.entity.interfaces.EntityPlayer;
 import org.allaymc.api.eventbus.event.entity.EntityDespawnEvent;
 import org.allaymc.api.eventbus.event.entity.EntitySpawnEvent;
+import org.allaymc.api.math.MathUtils;
 import org.allaymc.api.server.Server;
 import org.allaymc.api.utils.Utils;
 import org.allaymc.api.utils.hash.HashUtils;
@@ -19,34 +19,37 @@ import org.allaymc.api.world.manager.EntityManager;
 import org.allaymc.api.world.physics.EntityPhysicsEngine;
 import org.allaymc.api.world.storage.WorldStorage;
 import org.allaymc.server.AllayServer;
+import org.allaymc.server.concurrent.Mailbox;
+import org.allaymc.server.concurrent.ThreadGuard;
 import org.allaymc.server.entity.component.EntityBaseComponentImpl;
 import org.allaymc.server.entity.impl.EntityImpl;
-import org.allaymc.server.world.AllayWorld;
+import org.allaymc.server.world.AllayDimension;
 import org.allaymc.server.world.physics.AllayEntityPhysicsEngine;
+import org.jctools.maps.NonBlockingHashMapLong;
 import org.jetbrains.annotations.UnmodifiableView;
 
 import java.util.Collections;
 import java.util.Map;
-import java.util.Queue;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
- * {@code AllayEntityManager} coordinates
- * entity membership, ticking, physics registration, and persistence
- * for one dimension. Requests enter a concurrent task queue, while the live
- * runtime-ID map and immediate lifecycle operations belong to the dimension's
- * ticking context.
+ * {@code AllayEntityManager} coordinates entity membership, ticking, physics
+ * registration, and persistence for one dimension. Cross-thread lifecycle
+ * requests share the owning dimension's single-writer {@link Mailbox} so
+ * player admissions, chunk-unload callbacks, additions, and removals execute
+ * in strict FIFO order with isolated per-task error logging.
  *
  * <p>
- * Each tick checks autosave first, applies queued membership changes, waits for
- * parallel entity work, and then runs ordinary ticks and physics. Persistent
- * saves group entities by chunk and use the low half of each unique identifier
- * as the storage key, distinct from runtime membership keys. Removal requests
- * and writes are separate: queued removals can remain pending when saving
- * begins, and asynchronous writes are not observed for completion. Shutdown
- * drains queued additions before requesting removals and synchronous storage
- * writes, then drains removal tasks.
+ * Each tick checks autosave first, drains {@code mailbox}, runs parallel
+ * entity callbacks inside a read-only confinement scope, and then executes
+ * sequential ticks and physics. {@code entities} uses a lock-free map so
+ * read-only queries do not corrupt traversal, while writes stay serialized on
+ * the dimension context verified by {@link ThreadGuard}. Shutdown drains
+ * accepted additions before synchronous persistence and final removal cleanup.
+ * {@code spawnAdmissionLock} closes new-addition admission before that first
+ * drain, ensuring late producers cannot publish entities after the shutdown
+ * snapshot; removal tasks remain mailbox-serialized until final cleanup ends.
  *
  * @author Cool_Loong | daoge_cmd
  */
@@ -68,16 +71,26 @@ public class AllayEntityManager implements EntityManager {
      */
     protected final AllayEntityPhysicsEngine physicsService;
     /**
-     * {@code queue} accepts requests concurrently for one ticking-context
-     * consumer. A task exception stops the current drain without restoring the
-     * consumed task.
+     * {@code mailbox} serializes entity lifecycle tasks in FIFO order on the
+     * dimension's shared single-writer inbox.
      */
-    protected final Queue<Runnable> queue;
+    protected final Mailbox mailbox;
     /**
-     * {@code entities} holds live runtime-ID membership owned by the ticking
-     * context. Returned unmodifiable views do not make concurrent reads safe.
+     * {@code entities} maps runtime identifiers to live entities; mutations are
+     * confined to the dimension context while concurrent readers observe a
+     * lock-free map view.
      */
-    protected final Long2ObjectOpenHashMap<Entity> entities;
+    protected final Map<Long, Entity> entities;
+    /**
+     * {@code spawnAdmissionLock} serializes new entity admission with shutdown's
+     * transition to {@code acceptingSpawns == false}.
+     */
+    private final Object spawnAdmissionLock = new Object();
+    /**
+     * {@code acceptingSpawns} is read and written only while holding
+     * {@code spawnAdmissionLock}; shutdown disables it before draining accepted work.
+     */
+    private boolean acceptingSpawns = true;
     /**
      * {@code autoSaveTimer} counts elapsed autosave checks. Submission resets
      * the counter, while {@code checkAutoSaveImmediately()} raises it to
@@ -86,28 +99,33 @@ public class AllayEntityManager implements EntityManager {
     protected long autoSaveTimer = 0;
 
     /**
-     * Creates an empty entity manager and dimension physics service using the
-     * retained storage. Incoming requests use a concurrent queue, while callers
-     * must keep live-map operations in the ticking context.
+     * Creates an empty entity manager and physics service bound to the owning
+     * dimension's {@link Mailbox} (or an isolated mailbox for mock test
+     * dimensions).
      */
     public AllayEntityManager(Dimension dimension, WorldStorage worldStorage) {
         this.dimension = dimension;
         this.worldStorage = worldStorage;
         this.physicsService = new AllayEntityPhysicsEngine(dimension);
-        this.queue = PlatformDependent.newMpscQueue();
-        this.entities = new Long2ObjectOpenHashMap<>();
+        if (dimension instanceof AllayDimension allayDimension) {
+            this.mailbox = allayDimension.getMailbox();
+        } else {
+            var dimType = dimension.getDimensionType();
+            String dimId = dimType != null && dimType.getIdentifier() != null
+                    ? dimType.getIdentifier().toString()
+                    : "<mock>";
+            this.mailbox = new Mailbox("EntityManager #" + dimId);
+        }
+        this.entities = new NonBlockingHashMapLong<>();
     }
 
     /**
      * Checks persistence, processes queued membership changes, ticks entities,
-     * and advances physics in that order. Autosave can enqueue removals for
-     * entities outside loaded chunks, so processing the queue immediately
-     * afterward prevents them from remaining in the live tick set for another
-     * cycle. Parallel entity callbacks are joined before ordinary entity ticks.
-     * A failure in any uncaught phase stops subsequent phases without undoing
-     * completed membership or persistence requests.
+     * and advances physics in that order inside the dimension confinement
+     * context.
      */
     public void tick(long currentTick) {
+        ThreadGuard.ensureDimensionContext(dimension, "AllayEntityManager.tick");
         // Autosave can queue removal of entities outside loaded chunks; draining
         // those requests before entity ticks prevents them from surviving an extra
         // tick solely because the save check ran later.
@@ -118,33 +136,38 @@ public class AllayEntityManager implements EntityManager {
     }
 
     /**
-     * Processes queued lifecycle work while the dimension is otherwise idle.
-     * The caller must provide the same serialized execution context as normal
-     * ticking because tasks mutate live entity membership.
+     * Processes queued lifecycle work while the dimension is otherwise idle
+     * under the dimension confinement context.
      */
     public void idle() {
+        ThreadGuard.ensureDimensionContext(dimension, "AllayEntityManager.idle");
         processQueue();
     }
 
     /**
-     * Drains pending work, requests removal and synchronous saving of
-     * persistent entities, then drains newly queued removals. The ticking
-     * thread must already be stopped so these direct map operations cannot
-     * overlap normal processing. Initial draining applies pending additions
-     * before the save selection, but nonpersistent entities are excluded by the
-     * removal helper. Synchronous storage implementations may still impose
-     * batching limitations, and uncaught task or storage failures stop the
-     * remaining shutdown sequence.
+     * Closes spawn admission, drains previously accepted lifecycle work, saves
+     * persistent entities synchronously, drains their removals, and then closes
+     * {@code mailbox}. The method first changes {@code acceptingSpawns} while
+     * holding {@code spawnAdmissionLock}; each earlier addition has already
+     * published its task, and each later addition is rejected. This ordering
+     * prevents an entity from being admitted after the persistence snapshot but
+     * before mailbox closure. Removal admission stays open until shutdown has
+     * queued and drained its own cleanup tasks.
      */
     public void shutdown() {
+        ThreadGuard.ensureDimensionContext(dimension, "AllayEntityManager.shutdown");
+        synchronized (spawnAdmissionLock) {
+            acceptingSpawns = false;
+        }
         // The ticking thread is already stopped. Apply pending additions before
-        // selecting persistent entities so the shutdown save includes accepted
-        // entities that had not yet entered the live map.
+        // selecting persistent entities so the shutdown save includes every
+        // addition accepted before admission closed.
         processQueue();
         removeAndSaveEntitiesIf($ -> true, false);
         // Saving queues removal requests rather than applying them immediately;
-        // this final drain performs their lifecycle cleanup after write submission.
+        // this final drain performs their lifecycle cleanup before sealing mailbox.
         processQueue();
+        mailbox.close();
     }
 
     /**
@@ -170,24 +193,22 @@ public class AllayEntityManager implements EntityManager {
      * persistent entity remains, its later grouped save is expected to replace
      * stored content instead. During world stopping the empty replacement uses
      * the synchronous storage API; otherwise its asynchronous result is
-     * ignored.
+     * ignored. If mailbox admission fails, this method does not report or retry
+     * the skipped cleanup.
      */
     public void onChunkUnload(int chunkX, int chunkZ) {
-        // Deferring the membership scan avoids reading the nonconcurrent entity map
-        // from a chunk completion thread while lifecycle tasks may still change it.
-        this.queue.offer(() -> {
+        // Deferring the membership scan keeps entity lifecycle inspection serialized
+        // on the dimension context while chunk completion callbacks proceed.
+        this.mailbox.tryExecute(() -> {
             // Preserve stored content when a persistent live entity still maps here;
             // its grouped save can replace the snapshot after the unload transition.
-            for (var entry : entities.long2ObjectEntrySet()) {
-                var entity = entry.getValue();
+            for (var entity : entities.values()) {
                 if (!entity.isPersistent()) {
                     continue;
                 }
 
                 var loc = entity.getLocation();
-                // Truncation before shifting maps negative fractional positions
-                // differently from floor-based containing-chunk calculations.
-                if (chunkX == (int) loc.x() >> 4 && chunkZ == (int) loc.z() >> 4) {
+                if (chunkX == MathUtils.blockToChunk(loc.x()) && chunkZ == MathUtils.blockToChunk(loc.z())) {
                     return;
                 }
             }
@@ -205,28 +226,19 @@ public class AllayEntityManager implements EntityManager {
     }
 
     /**
-     * Drains queued tasks on the current ticking or shutdown thread. Tasks are
-     * removed before invocation, so a thrown callback consumes that task and
-     * leaves subsequent entries pending for a later drain.
+     * Drains buffered tasks on {@code mailbox} in FIFO order with per-task
+     * exception isolation so a failing callback cannot abort subsequent
+     * lifecycle operations.
      */
     protected void processQueue() {
-        Runnable task;
-        // Polling transfers each request out of pending storage before
-        // invocation; a failing task is not replayed automatically, and later
-        // tasks remain in the queue.
-        while ((task = queue.poll()) != null) {
-            task.run();
-        }
+        mailbox.drainAll();
     }
 
     /**
-     * Runs parallel-tick components on the compute pool and joins their
-     * completion before ordinary entity ticks. The membership snapshot used for
-     * parallel work does not clone entities, so component implementations must
-     * respect their own shared-state rules. After all parallel work completes
-     * normally, every currently managed entity receives its ordinary tick. A
-     * failed parallel join prevents that ordinary pass, while an ordinary tick
-     * failure stops later entries.
+     * Runs parallel-tick components on the compute pool under a read-only
+     * confinement guard and joins their completion before ordinary entity
+     * ticks. After all parallel work completes normally, every currently
+     * managed entity receives its sequential tick.
      */
     protected void tickEntities(long currentTick) {
         // Snapshot membership for parallel callbacks, then join before ordinary
@@ -238,7 +250,7 @@ public class AllayEntityManager implements EntityManager {
             Utils.forEachInParallel(
                     parallelTickEntities,
                     Server.getInstance().getComputeThreadPool(),
-                    entity -> ((EntityParallelTickComponent) entity).parallelTick()
+                    entity -> ThreadGuard.runInParallelReadOnly(() -> ((EntityParallelTickComponent) entity).parallelTick())
             ).join();
         }
 
@@ -251,10 +263,9 @@ public class AllayEntityManager implements EntityManager {
      * Advances the autosave counter and, at the configured cycle, selects
      * persistent entities outside loaded chunks for removal and saving.
      * Remaining loaded-chunk entities are grouped for asynchronous saving
-     * afterward. Chunk classification casts locations to integers before
-     * shifting, so negative fractional coordinates follow truncation rather
-     * than mathematical floor. The timer resets before requests are issued, and
-     * write results are not awaited; persistence failure does not automatically
+     * afterward. Chunk classification floors positions before shifting, matching
+     * block and loader chunk selection. The timer resets before requests are
+     * issued, and write results are not awaited; persistence failure does not automatically
      * repeat this cycle.
      */
     protected void checkAutoSave() {
@@ -265,9 +276,7 @@ public class AllayEntityManager implements EntityManager {
             autoSaveTimer = 0;
             removeAndSaveEntitiesIf(entity -> {
                 var loc = entity.getLocation();
-                // Casting truncates negative fractions before chunk conversion, unlike
-                // floor-based chunk selection used by loader activity checks.
-                var hashXZ = HashUtils.hashXZ(((int) loc.x()) >> 4, ((int) loc.z()) >> 4);
+                var hashXZ = HashUtils.hashXZ(MathUtils.blockToChunk(loc.x()), MathUtils.blockToChunk(loc.z()));
                 return !dimension.getChunkManager().isChunkLoaded(hashXZ);
             }, true);
             saveLoadedEntities();
@@ -279,9 +288,10 @@ public class AllayEntityManager implements EntityManager {
      * one replacement snapshot per nonempty group. Membership uses runtime
      * identifiers, but each saved group uses the least significant bits of
      * entity unique identifiers, matching the storage API. Chunk coordinates
-     * come from integer-cast positions, including truncation for negative
-     * fractions. No empty groups are written and no futures are observed, so
-     * this pass neither clears untouched chunks nor reports persistence
+     * floor world positions before shifting, including negative fractions.
+     * Empty groups are omitted so autosave does not clear unrelated chunks;
+     * chunk-unload cleanup handles empty snapshots separately. This pass does
+     * not observe write futures and therefore does not report persistence
      * completion.
      */
     protected void saveLoadedEntities() {
@@ -295,9 +305,7 @@ public class AllayEntityManager implements EntityManager {
             }
 
             var loc = entity.getLocation();
-            // Casting truncates negative fractions before chunk conversion, unlike
-            // floor-based chunk selection used by loader activity checks.
-            var hashXZ = HashUtils.hashXZ(((int) loc.x()) >> 4, ((int) loc.z()) >> 4);
+            var hashXZ = HashUtils.hashXZ(MathUtils.blockToChunk(loc.x()), MathUtils.blockToChunk(loc.z()));
             if (!dimension.getChunkManager().isChunkLoaded(hashXZ)) {
                 continue;
             }
@@ -337,9 +345,7 @@ public class AllayEntityManager implements EntityManager {
             }
 
             var loc = entity.getLocation();
-            // Casting truncates negative fractions before chunk conversion, unlike
-            // floor-based chunk selection used by loader activity checks.
-            var hashXZ = HashUtils.hashXZ(((int) loc.x()) >> 4, ((int) loc.z()) >> 4);
+            var hashXZ = HashUtils.hashXZ(MathUtils.blockToChunk(loc.x()), MathUtils.blockToChunk(loc.z()));
             if (predicate.test(entity)) {
                 removedEntities
                         .computeIfAbsent(hashXZ, $ -> new Long2ObjectOpenHashMap<>())
@@ -368,12 +374,19 @@ public class AllayEntityManager implements EntityManager {
 
     /**
      * Queues addition only when spawning is permitted and the base component
-     * accepts {@code SPAWNED_LATER}. An accepted transition queues immediate addition
-     * followed by the callback, then wakes the world. Rejected requests do not
-     * invoke the callback, and a thrown addition prevents it from running. The
-     * immediate helper can also return after detecting a duplicate runtime ID,
-     * so callback execution alone does not guarantee that this request inserted
-     * the entity.
+     * accepts {@code SPAWNED_LATER}. The method holds the base-component monitor
+     * while publishing the task, so {@link #removeEntity(Entity, Runnable)} can
+     * enqueue removal strictly after an accepted addition in FIFO order. A closed
+     * mailbox restores {@code DESPAWNED}; accepted work runs the addition before
+     * {@code callback}, even if a duplicate runtime ID prevents insertion. If the
+     * state transition is rejected, no task is submitted and the callback is not
+     * invoked.
+     *
+     * <p>
+     * {@code spawnAdmissionLock} serializes this publication with shutdown. Once
+     * shutdown closes admission, this method logs and rejects later additions
+     * before changing entity state, so they cannot appear after persistence has
+     * selected the entities to save.
      */
     @Override
     public void addEntity(Entity entity, Runnable callback) {
@@ -382,39 +395,46 @@ public class AllayEntityManager implements EntityManager {
             return;
         }
 
-        if (((EntityBaseComponentImpl) ((EntityImpl) entity).getBaseComponent()).setState(EntityState.SPAWNED_LATER)) {
-            // The accepted state transition precedes queue publication and
-            // world wakeup; the callback runs only after the queued addition
-            // helper returns, including its duplicate-entry early return.
-            queue.add(() -> {
-                addEntityImmediately(entity);
-                callback.run();
-            });
-
-            ((AllayWorld) this.dimension.getWorld()).wakeUp();
+        var baseComponent = (EntityBaseComponentImpl) ((EntityImpl) entity).getBaseComponent();
+        synchronized (spawnAdmissionLock) {
+            if (!acceptingSpawns) {
+                log.warn("Rejecting entity addition during shutdown. Entity: {}", entity);
+                return;
+            }
+            // Publish under the state monitor so a racing removal enters the FIFO
+            // mailbox strictly behind this accepted spawn task.
+            synchronized (baseComponent) {
+                if (baseComponent.setState(EntityState.SPAWNED_LATER)) {
+                    if (!mailbox.tryExecute(() -> {
+                        addEntityImmediately(entity);
+                        callback.run();
+                    })) {
+                        baseComponent.setState(EntityState.DESPAWNED);
+                    }
+                }
+            }
         }
     }
 
     /**
      * Publishes the spawn event, inserts runtime membership when absent, then
      * registers physics and current chunk viewers before marking the entity
-     * {@code ALIVE}. Duplicate runtime identifiers log a warning and return after the
-     * event without replacing the existing entity. The operation belongs to the
-     * ticking context, and exceptions after insertion leave preceding
-     * registration steps intact. Viewer spawning applies only to actual players
-     * attached to the entity's current chunk.
+     * {@code ALIVE}. Callers must own the dimension confinement context.
+     * Duplicate runtime identifiers log a warning, revert the entity to
+     * {@code DESPAWNED}, and return without replacing the existing entity.
      */
     protected void addEntityImmediately(Entity entity) {
+        ThreadGuard.ensureDimensionContext(dimension, "AllayEntityManager.addEntityImmediately");
         new EntitySpawnEvent(entity).call();
         // Membership is inserted after event delivery but before physics and
         // viewer setup; a later failure leaves earlier steps applied without
         // compensating removal in this helper.
         var current = entities.putIfAbsent(entity.getRuntimeId(), entity);
         if (current != null) {
-            // A duplicate runtime ID preserves the existing map entry and skips
-            // later registration, but the enclosing queued task still invokes
-            // its callback after this return.
+            // Reset state to DESPAWNED when duplicate registration is rejected so the
+            // entity does not remain stranded in SPAWNED_LATER forever.
             log.warn("Trying to add an entity which already exists! Entity: {}", entity);
+            ((EntityBaseComponentImpl) ((EntityImpl) entity).getBaseComponent()).setState(EntityState.DESPAWNED);
             return;
         }
 
@@ -431,22 +451,47 @@ public class AllayEntityManager implements EntityManager {
     }
 
     /**
-     * Queues removal only when the base component accepts {@code DESPAWNED_LATER}, then
-     * wakes the world. The callback runs after immediate removal returns;
-     * rejected transitions and thrown removal steps do not invoke it.
+     * Enqueues removal onto {@code mailbox} when {@code entity} is spawned or
+     * currently awaiting its queued {@code SPAWNED_LATER} insertion.
+     *
+     * <p>
+     * Synchronizing on {@code baseComponent} orders {@code SPAWNED_LATER}
+     * removal requests strictly behind the already queued addition task in the
+     * single FIFO {@code mailbox}, preventing rapid add-then-remove sequences
+     * or reentrant {@code EntitySpawnEvent} removals from stranding ghost
+     * entities. If that pending-spawn removal cannot enter a closed mailbox, the
+     * state returns to {@code DESPAWNED} and its callback runs after the monitor
+     * is released. If an already-spawned removal cannot enter, its state remains
+     * pending, and the method logs instead of invoking the callback before cleanup.
      */
     @Override
     public void removeEntity(Entity entity, Runnable callback) {
-        if (((EntityBaseComponentImpl) ((EntityImpl) entity).getBaseComponent()).setState(EntityState.DESPAWNED_LATER)) {
-            // Queue publication follows the accepted despawn transition; wakeup makes
-            // idle-world processing possible, but callback completion still depends on
-            // every immediate removal step returning normally.
-            queue.add(() -> {
-                removeEntityImmediately(entity);
-                callback.run();
-            });
-
-            ((AllayWorld) this.dimension.getWorld()).wakeUp();
+        var baseComponent = (EntityBaseComponentImpl) ((EntityImpl) entity).getBaseComponent();
+        boolean runCallbackAfterLock = false;
+        synchronized (baseComponent) {
+            if (entity.getState() == EntityState.SPAWNED_LATER) {
+                // The matching addEntity task is already ahead of us in this FIFO mailbox;
+                // claim DESPAWNED_LATER immediately after that task publishes ALIVE.
+                if (!mailbox.tryExecute(() -> {
+                    if (baseComponent.setState(EntityState.DESPAWNED_LATER)) {
+                        removeEntityImmediately(entity);
+                        callback.run();
+                    }
+                })) {
+                    baseComponent.setState(EntityState.DESPAWNED);
+                    runCallbackAfterLock = true;
+                }
+            } else if (baseComponent.setState(EntityState.DESPAWNED_LATER)) {
+                if (!mailbox.tryExecute(() -> {
+                    removeEntityImmediately(entity);
+                    callback.run();
+                })) {
+                    log.error("Could not enqueue removal for entity {} because its dimension mailbox is closed", entity);
+                }
+            }
+        }
+        if (runCallbackAfterLock) {
+            callback.run();
         }
     }
 
@@ -454,12 +499,10 @@ public class AllayEntityManager implements EntityManager {
      * Publishes the despawn event, wakes a sleeping entity, removes membership
      * and physics registration, and despawns viewers before marking {@code DESPAWNED}.
      * Waking first lets sleepable behavior clear occupied-bed state while the
-     * entity is still available to that behavior. The caller must own the
-     * ticking context. Exceptions stop subsequent steps without restoring
-     * already removed membership or viewer state, so this sequence is not an
-     * atomic lifecycle transaction.
+     * entity is still available. The caller must own the dimension context.
      */
     protected void removeEntityImmediately(Entity entity) {
+        ThreadGuard.ensureDimensionContext(dimension, "AllayEntityManager.removeEntityImmediately");
         new EntityDespawnEvent(entity).call();
 
         // Wake before detaching membership and physics so sleeping behavior can
@@ -476,8 +519,8 @@ public class AllayEntityManager implements EntityManager {
 
     /**
      * Returns the shared entity mapped by runtime identifier, or {@code null} when
-     * absent. The underlying membership map is not concurrent, so callers must
-     * respect the manager's ticking-context access requirement.
+     * absent. Concurrent reads are safe, while lifecycle mutations on the
+     * returned entity remain confined to the owning dimension context.
      */
     @Override
     public Entity getEntity(long runtimeId) {
@@ -486,9 +529,8 @@ public class AllayEntityManager implements EntityManager {
 
     /**
      * Returns an unmodifiable live view of runtime-ID membership without
-     * copying entities. The underlying map is not concurrent; the view
-     * restricts mutation through its API but does not make iteration
-     * thread-safe.
+     * copying entities. Concurrent traversal of the lock-free backing map is
+     * safe, though entity mutations still require the dimension context.
      */
     @Override
     public @UnmodifiableView Map<Long, Entity> getEntities() {
@@ -496,29 +538,26 @@ public class AllayEntityManager implements EntityManager {
     }
 
     /**
-     * Queues chunk-filtered iteration for a later task drain in the ticking
-     * context. Unlike addition and removal, this submission does not wake the
-     * world, so idle processing must occur separately.
+     * Enqueues chunk-filtered iteration onto {@code mailbox} and wakes an idle
+     * owning world so {@code consumer} runs on the dimension context.
      */
     @Override
     public void forEachEntitiesInChunk(int chunkX, int chunkZ, Consumer<Entity> consumer) {
-        queue.add(() -> forEachEntitiesInChunkImmediately(chunkX, chunkZ, consumer));
+        mailbox.tryExecute(() -> forEachEntitiesInChunkImmediately(chunkX, chunkZ, consumer));
     }
 
     /**
-     * Invokes the consumer immediately for live entities whose integer-cast
-     * positions map to the requested chunk. Callers must own the ticking
-     * context; negative fractional coordinates are truncated before shifting
-     * rather than floored.
+     * Invokes the consumer immediately for live entities whose floored
+     * positions map to the requested chunk. Callers must own the dimension
+     * context; flooring keeps negative fractional coordinates aligned with
+     * chunk loading and block lookup.
      */
     @Override
     public void forEachEntitiesInChunkImmediately(int chunkX, int chunkZ, Consumer<Entity> consumer) {
-        for (var entry : entities.long2ObjectEntrySet()) {
-            var entity = entry.getValue();
+        ThreadGuard.ensureDimensionContext(dimension, "AllayEntityManager.forEachEntitiesInChunkImmediately");
+        for (var entity : entities.values()) {
             var loc = entity.getLocation();
-            // Truncation before shifting maps negative fractional positions
-            // differently from floor-based containing-chunk calculations.
-            if (chunkX == (int) loc.x() >> 4 && chunkZ == (int) loc.z() >> 4) {
+            if (chunkX == MathUtils.blockToChunk(loc.x()) && chunkZ == MathUtils.blockToChunk(loc.z())) {
                 consumer.accept(entity);
             }
         }

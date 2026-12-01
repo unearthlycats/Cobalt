@@ -62,4 +62,27 @@ public class AllayEmptyPlayerStorage extends AllayPlayerStorage {
     public boolean hasPlayerData(UUID uuid) {
         return false;
     }
+
+    /**
+     * Returns {@code null} because this storage retains no player identity records.
+     */
+    @Override
+    OfflineIdentity readOfflinePlayerIdentity(UUID uuid) {
+        return null;
+    }
+
+    /**
+     * Returns {@code null} because this storage retains no player identity records.
+     */
+    @Override
+    OfflineIdentity readOfflinePlayerIdentity(String name) {
+        return null;
+    }
+
+    /**
+     * Discards the identity because this storage has no persistent player state.
+     */
+    @Override
+    void saveOfflinePlayerIdentity(UUID uuid, String name, UUID registryRunId, long revision) {
+    }
 }
