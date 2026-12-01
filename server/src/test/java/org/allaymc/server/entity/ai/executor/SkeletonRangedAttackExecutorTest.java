@@ -14,12 +14,20 @@ import org.allaymc.api.player.GameMode;
 import org.allaymc.api.world.Dimension;
 import org.allaymc.api.world.manager.EntityManager;
 import org.joml.Vector3d;
+import org.joml.Vector3dc;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentCaptor.forClass;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
@@ -52,8 +60,9 @@ class SkeletonRangedAttackExecutorTest {
         for (int tick = 0; tick < 8; tick++) {
             assertTrue(executor.execute(fixture.skeleton));
         }
+        assertTrue(executor.execute(fixture.skeleton));
 
-        verify(fixture.target).attack(any());
+        verify(fixture.target, times(1)).attack(any());
         verify(fixture.target).addEffect(any(EffectInstance.class));
     }
 
@@ -92,6 +101,10 @@ class SkeletonRangedAttackExecutorTest {
 
         verify(fixture.memory).put(MemoryTypes.SKELETON_DRAWING_BOW, true);
         verify(fixture.skeleton.getDimension().getEntityManager(), never()).addEntity(any());
+        var syncedAction = forClass(Runnable.class);
+        verify(fixture.skeleton.getBehaviorGroup()).addSyncedAction(syncedAction.capture());
+        syncedAction.getValue().run();
+        verify(fixture.skeleton).broadcastState();
 
         executor.onStop(fixture.skeleton);
 
@@ -115,6 +128,36 @@ class SkeletonRangedAttackExecutorTest {
 
         verify(fixture.skeleton).setMotion(new Vector3d(0, -0.1, 0));
         verify(fixture.skeleton, never()).setMoveTarget(any());
+        verify(fixture.skeleton).setLookTarget(any());
+    }
+
+    /**
+     * Updates the retained look vector as a target moves while the Skeleton remains in its firing band.
+     * Reusing the vector lets the look controller follow current coordinates without replacing target memory each tick.
+     */
+    @Test
+    void lookTargetTracksMovingTargetWithoutReplacingVector() {
+        var fixture = fixture(8.0, GameMode.SURVIVAL);
+        var targetLocation = new AtomicReference<>(new Location3d(8, 64, 0, fixture.skeleton.getDimension()));
+        var retainedLookTarget = new AtomicReference<Vector3dc>();
+        when(fixture.target.getLocation()).thenAnswer(invocation -> targetLocation.get());
+        when(fixture.skeleton.getLookTarget()).thenAnswer(invocation -> retainedLookTarget.get());
+        doAnswer(invocation -> {
+            retainedLookTarget.set(invocation.getArgument(0));
+            return null;
+        }).when(fixture.skeleton).setLookTarget(any());
+        var executor = new SkeletonRangedAttackExecutor(
+                SkeletonRangedAttackExecutor.Profile.SKELETON
+        );
+        executor.onStart(fixture.skeleton);
+
+        assertTrue(executor.execute(fixture.skeleton));
+        var originalLookTarget = retainedLookTarget.get();
+        targetLocation.set(new Location3d(8, 64, 3, fixture.skeleton.getDimension()));
+        assertTrue(executor.execute(fixture.skeleton));
+
+        assertSame(originalLookTarget, retainedLookTarget.get());
+        assertEquals(3.0, retainedLookTarget.get().z(), 0.001);
     }
 
     /**
@@ -132,6 +175,53 @@ class SkeletonRangedAttackExecutorTest {
         assertTrue(executor.execute(fixture.skeleton));
 
         verify(fixture.skeleton).setMoveTarget(any());
+    }
+
+    /**
+     * Routes a bow-using Skeleton away from a nearby target while preserving its existing close-range melee fallback.
+     * The selected point must increase horizontal separation rather than holding a stationary firing stance.
+     */
+    @Test
+    void targetTooCloseStartsRetreatRoute() {
+        var fixture = fixture(1.0, GameMode.SURVIVAL);
+        var executor = new SkeletonRangedAttackExecutor(
+                SkeletonRangedAttackExecutor.Profile.SKELETON
+        );
+        executor.onStart(fixture.skeleton);
+
+        assertTrue(executor.execute(fixture.skeleton));
+
+        var routeCaptor = forClass(Vector3dc.class);
+        verify(fixture.skeleton).setMoveTarget(routeCaptor.capture());
+        assertEquals(-3.5, routeCaptor.getValue().x(), 0.001);
+        assertEquals(0.0, routeCaptor.getValue().z(), 0.001);
+    }
+
+    /**
+     * Repositions laterally during the cooldown after close-range defense without drawing the bow during movement.
+     * A moving target updates its position before the cooldown route is selected.
+     */
+    @Test
+    void repositionsDuringCooldownBetweenAttacks() {
+        var fixture = fixture(1.0, GameMode.SURVIVAL);
+        var targetLocation = new AtomicReference<>(new Location3d(1, 64, 0, fixture.skeleton.getDimension()));
+        when(fixture.target.getLocation()).thenAnswer(invocation -> targetLocation.get());
+        var executor = new SkeletonRangedAttackExecutor(
+                SkeletonRangedAttackExecutor.Profile.SKELETON
+        );
+        executor.onStart(fixture.skeleton);
+
+        for (int tick = 0; tick < 8; tick++) {
+            assertTrue(executor.execute(fixture.skeleton));
+        }
+        targetLocation.set(new Location3d(8, 64, 0, fixture.skeleton.getDimension()));
+
+        assertTrue(executor.execute(fixture.skeleton));
+
+        var routeCaptor = forClass(Vector3dc.class);
+        verify(fixture.skeleton, org.mockito.Mockito.atLeastOnce()).setMoveTarget(routeCaptor.capture());
+        assertEquals(0.0, routeCaptor.getValue().x(), 0.001);
+        assertEquals(2.0, routeCaptor.getValue().z(), 0.001);
     }
 
     /**

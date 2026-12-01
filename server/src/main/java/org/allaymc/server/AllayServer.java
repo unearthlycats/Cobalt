@@ -17,12 +17,15 @@ import org.allaymc.api.message.TrKeys;
 import org.allaymc.api.permission.ConstantPermissionCalculator;
 import org.allaymc.api.permission.PermissionCalculator;
 import org.allaymc.api.permission.Tristate;
+import org.allaymc.api.player.OfflinePlayer;
 import org.allaymc.api.scheduler.Scheduler;
 import org.allaymc.api.scoreboard.ScoreboardManager;
 import org.allaymc.api.server.Server;
 import org.allaymc.api.server.ServerState;
 import org.allaymc.api.utils.TextFormat;
+import org.allaymc.server.concurrent.ThreadGuard;
 import org.allaymc.server.eventbus.AllayEventBus;
+import org.allaymc.server.network.AllayNetherNetInterface;
 import org.allaymc.server.network.AllayNetworkManager;
 import org.allaymc.server.network.AllayRakNetInterface;
 import org.allaymc.server.network.protocol.ProtocolRegistry;
@@ -44,6 +47,8 @@ import org.apache.logging.log4j.core.LoggerContext;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
@@ -66,6 +71,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * resuming the remaining cleanup steps; {@code STOPPED} is published only if the full
  * sequence returns. Executor shutdown does not await all submitted tasks, and
  * the atomic lifecycle state does not make unrelated service operations atomic.
+ * Plugin-facing offline-player lookups delegate to the player manager, which keeps
+ * synchronous resolution in memory and schedules persistent identity reads on the
+ * server-owned virtual-thread executor.
  *
  * @author daoge_cmd
  */
@@ -151,14 +159,27 @@ public final class AllayServer implements Server {
 
     /**
      * Creates shared services from the already loaded configuration in {@code STARTING}.
-     * Service constructors may open storage or create directories; networking
-     * and the main tick loop begin only in {@code start}. The initial broadcast channel
-     * includes the server console, whose default permission policy allows everything.
+     * Enables configured RakNet and NetherNet transports, preferring RakNet as
+     * the default interface when both are enabled and throwing
+     * {@code IllegalStateException} when neither is enabled. Service
+     * constructors may open storage or create directories; networking and the
+     * main tick loop begin only in {@code start}. The initial broadcast channel
+     * includes the server console, whose default permission policy allows
+     * everything.
      */
     private AllayServer() {
         this.state = new AtomicReference<>(ServerState.STARTING);
-        var rakNetInterface = new AllayRakNetInterface(this);
-        var networkManager = new AllayNetworkManager(rakNetInterface);
+        var networkSettings = SETTINGS.networkSettings();
+        var rakNetInterface = networkSettings.transport().raknet().enable() ? new AllayRakNetInterface(this) : null;
+        var netherNetInterface = networkSettings.transport().nethernet().enable() ? new AllayNetherNetInterface(this) : null;
+        if (rakNetInterface == null && netherNetInterface == null) {
+            throw new IllegalStateException("At least one network transport must be enabled");
+        }
+
+        var defaultInterface = rakNetInterface != null ? rakNetInterface : netherNetInterface;
+        var networkManager = netherNetInterface != null && netherNetInterface != defaultInterface
+                ? new AllayNetworkManager(defaultInterface, netherNetInterface)
+                : new AllayNetworkManager(defaultInterface);
         this.playerManager = new AllayPlayerManager(SETTINGS.storageSettings().savePlayerData() ? new AllayNBTFilePlayerStorage(Path.of("players")) : AllayEmptyPlayerStorage.INSTANCE, networkManager);
         this.worldPool = new AllayWorldPool();
         this.computeThreadPool = createComputeThreadPool();
@@ -222,11 +243,13 @@ public final class AllayServer implements Server {
     }
 
     /**
-     * Publishes {@code RUNNING} when the main loop starts and optionally starts console
-     * input. A virtual console thread is created only when {@code System.console()} is
-     * available; no separate console thread is tracked for joining here.
+     * Binds the server thread for runtime confinement diagnostics, publishes
+     * {@code RUNNING}, and optionally starts console input. A virtual console
+     * thread is created only when {@code System.console()} is available; no
+     * separate console thread is tracked for joining here.
      */
     private void onServerStart() {
+        ThreadGuard.bindServerThread(Thread.currentThread());
         this.state.set(ServerState.RUNNING);
 
         if (System.console() != null) {
@@ -237,9 +260,10 @@ public final class AllayServer implements Server {
     }
 
     /**
-     * Runs shutdown cleanup and logs any uncaught failure from the sequence.
-     * A failure aborts the remaining cleanup rather than retrying it, and may
-     * leave state at {@code STOPPING} instead of reaching {@code STOPPED}.
+     * Runs shutdown cleanup, clears the server-thread confinement binding, and
+     * logs any uncaught failure from the sequence. A failure aborts the remaining
+     * cleanup rather than retrying it, and may leave state at {@code STOPPING}
+     * instead of reaching {@code STOPPED}.
      */
     private void onServerStop() {
         try {
@@ -248,6 +272,8 @@ public final class AllayServer implements Server {
             // The loop is already exiting, so report cleanup failure without
             // restarting it; unexecuted cleanup stages and lifecycle state remain unchanged.
             log.error("Error while stopping the server", throwable);
+        } finally {
+            ThreadGuard.bindServerThread(null);
         }
     }
 
@@ -282,9 +308,12 @@ public final class AllayServer implements Server {
         var ctx = (LoggerContext) LogManager.getContext(false);
         var log4jConfig = ctx.getConfiguration();
         var loggerConfig = log4jConfig.getLoggerConfig(LogManager.ROOT_LOGGER_NAME);
-        if (SETTINGS.genericSettings().debug() && Level.DEBUG.isLessSpecificThan(loggerConfig.getLevel())) {
-            loggerConfig.setLevel(Level.DEBUG);
-            ctx.updateLoggers();
+        if (SETTINGS.genericSettings().debug()) {
+            ThreadGuard.setEnabled(true);
+            if (Level.DEBUG.isLessSpecificThan(loggerConfig.getLevel())) {
+                loggerConfig.setLevel(Level.DEBUG);
+                ctx.updateLoggers();
+            }
         }
 
         // Signal handling requests cleanup on the server loop and waits for its
@@ -314,22 +343,24 @@ public final class AllayServer implements Server {
         this.playerManager.startNetworkInterfaces();
 
         this.startTime = System.currentTimeMillis();
-        if (SETTINGS.networkSettings().enablev6()) {
-            sendTranslatable(
-                    TrKeys.ALLAY_NETWORK_INTERFACE_STARTED,
-                    SETTINGS.networkSettings().ip(),
-                    String.valueOf(SETTINGS.networkSettings().port()),
-                    SETTINGS.networkSettings().ipv6(),
-                    String.valueOf(SETTINGS.networkSettings().portv6()),
-                    String.valueOf(startTime - initialTime)
-            );
-        } else {
-            sendTranslatable(
-                    TrKeys.ALLAY_NETWORK_INTERFACE_STARTED_V4ONLY,
-                    SETTINGS.networkSettings().ip(),
-                    String.valueOf(SETTINGS.networkSettings().port()),
-                    String.valueOf(startTime - initialTime)
-            );
+        if (SETTINGS.networkSettings().transport().raknet().enable()) {
+            if (SETTINGS.networkSettings().enablev6()) {
+                sendTranslatable(
+                        TrKeys.ALLAY_NETWORK_INTERFACE_STARTED,
+                        SETTINGS.networkSettings().ip(),
+                        String.valueOf(SETTINGS.networkSettings().port()),
+                        SETTINGS.networkSettings().ipv6(),
+                        String.valueOf(SETTINGS.networkSettings().portv6()),
+                        String.valueOf(startTime - initialTime)
+                );
+            } else {
+                sendTranslatable(
+                        TrKeys.ALLAY_NETWORK_INTERFACE_STARTED_V4ONLY,
+                        SETTINGS.networkSettings().ip(),
+                        String.valueOf(SETTINGS.networkSettings().port()),
+                        String.valueOf(startTime - initialTime)
+                );
+            }
         }
 
         AllayMetrics.start();
@@ -380,6 +411,46 @@ public final class AllayServer implements Server {
     @Override
     public ServerState getState() {
         return this.state.get();
+    }
+
+    /**
+     * Returns an online or cached identity without consulting persistent storage.
+     * The player manager returns {@code null} when the UUID is not in its bounded
+     * memory indexes, even if a disk record may exist.
+     */
+    @Override
+    public OfflinePlayer getOfflinePlayer(UUID uuid) {
+        return playerManager.getOfflinePlayer(uuid);
+    }
+
+    /**
+     * Returns an exact, case-sensitive online or cached name match without disk
+     * access. The manager returns {@code null} for unknown or ambiguous names.
+     */
+    @Override
+    public OfflinePlayer getOfflinePlayer(String name) {
+        return playerManager.getOfflinePlayer(name);
+    }
+
+    /**
+     * Delegates UUID resolution to the player manager, which completes immediately
+     * for memory hits and otherwise performs the storage read on the virtual pool.
+     * Callbacks may therefore run inline or on a virtual thread and must not assume
+     * either a stable callback thread or main-thread access.
+     */
+    @Override
+    public CompletableFuture<OfflinePlayer> getOfflinePlayerAsync(UUID uuid) {
+        return playerManager.getOfflinePlayerAsync(uuid);
+    }
+
+    /**
+     * Delegates exact-name resolution to the player manager, which performs any
+     * persistent index lookup away from the calling thread. Callbacks may run inline
+     * or on a virtual thread, so they must not assume main-thread access.
+     */
+    @Override
+    public CompletableFuture<OfflinePlayer> getOfflinePlayerAsync(String name) {
+        return playerManager.getOfflinePlayerAsync(name);
     }
 
     /**

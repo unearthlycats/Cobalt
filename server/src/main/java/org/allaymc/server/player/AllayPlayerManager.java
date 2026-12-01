@@ -5,18 +5,21 @@ import eu.okaeri.configs.ConfigManager;
 import eu.okaeri.configs.OkaeriConfig;
 import eu.okaeri.configs.annotation.Comment;
 import eu.okaeri.configs.annotation.CustomKey;
-import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import lombok.Getter;
+import lombok.extern.slf4j.Slf4j;
 import lombok.experimental.Accessors;
 import org.allaymc.api.eventbus.event.server.*;
 import org.allaymc.api.message.TrKeys;
 import org.allaymc.api.player.ClientState;
+import org.allaymc.api.player.OfflinePlayer;
 import org.allaymc.api.player.Player;
 import org.allaymc.api.player.PlayerManager;
 import org.allaymc.api.server.Server;
-import org.allaymc.api.utils.AllayStringUtils;
+import org.allaymc.api.server.ServerState;
 import org.allaymc.api.utils.TextFormat;
+import org.allaymc.api.world.WorldState;
 import org.allaymc.server.AllayServer;
+import org.allaymc.server.concurrent.ThreadGuard;
 import org.allaymc.server.network.AllayNetworkInterface;
 import org.allaymc.server.network.AllayNetworkManager;
 import org.allaymc.server.utils.Utils;
@@ -28,6 +31,12 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * {@code AllayPlayerManager} tracks online player connections and manages storage,
@@ -37,16 +46,19 @@ import java.util.UUID;
  * dispatch their own cancellable events before changing the corresponding policy.
  *
  * <p>
- * Online membership is keyed by resolved UUID. Adding a duplicate identity replaces
- * the map entry before disconnecting its former connection, and removal checks
- * object identity so the old connection cannot delete the replacement entry. The
- * synchronized add and remove methods protect that membership sequence, but other
- * reads and mutations do not share the same synchronization. Callers must therefore
- * preserve the server's execution discipline rather than treating the whole manager
- * as thread-safe.
+ * Online membership is keyed by resolved UUID in a {@link ConcurrentHashMap} so
+ * concurrent readers, server ticks, and administrative queries can traverse
+ * {@code players} safely without risking map corruption. A bounded identity
+ * registry retains UUID/name views without retaining disconnected players; its
+ * storage index is read and written on the server-owned background executor.
+ * {@link #addPlayer(Player)} replaces duplicate identities atomically via
+ * {@code put}, while {@link #removePlayer(Player)} uses two-argument
+ * {@code remove(uuid, player)} without holding a manager monitor across quit
+ * events, dimension mailbox waits, or player-storage writes.
  *
  * @author daoge_cmd
  */
+@Slf4j
 public class AllayPlayerManager implements PlayerManager {
 
     /**
@@ -81,7 +93,11 @@ public class AllayPlayerManager implements PlayerManager {
      * identities replace earlier values; only {@code addPlayer} and
      * {@code removePlayer} synchronize their membership sequences.
      */
-    protected final Map<UUID, Player> players;
+    protected final ConcurrentMap<UUID, Player> players;
+    /**
+     * Bounded UUID/name identity views backed by the online map and player storage.
+     */
+    private final AllayOfflinePlayerRegistry offlinePlayerRegistry;
     /**
      * Mutable player and IP ban configuration.
      */
@@ -98,6 +114,12 @@ public class AllayPlayerManager implements PlayerManager {
      * Maximum advertised online player count.
      */
     protected int maxPlayerCount;
+    /**
+     * {@code playerCountLock} serializes advertised online-count reads and
+     * interface updates so concurrent joins and disconnects publish the latest
+     * map size in order.
+     */
+    private final Object playerCountLock = new Object();
 
     /**
      * Creates the player manager with the supplied storage and network managers. The
@@ -109,18 +131,23 @@ public class AllayPlayerManager implements PlayerManager {
         this.playerStorage = playerStorage;
         this.networkManager = networkManager;
         this.maxPlayerCount = AllayServer.getSettings().genericSettings().maxPlayerCount();
-        this.players = new Object2ObjectOpenHashMap<>();
+        this.players = new ConcurrentHashMap<>();
+        this.offlinePlayerRegistry = new AllayOfflinePlayerRegistry(
+                this.players,
+                playerStorage,
+                () -> Server.getInstance().getVirtualThreadPool()
+        );
         this.banInfo = ConfigManager.create(BanInfo.class, org.allaymc.server.utils.Utils.createConfigInitializer(Path.of(BAN_INFO_FILE_NAME)));
         this.whitelist = ConfigManager.create(Whitelist.class, Utils.createConfigInitializer(Path.of(WHITELIST_FILE_NAME)));
         this.operators = ConfigManager.create(Operators.class, Utils.createConfigInitializer(Path.of(OPERATORS_FILE_NAME)));
     }
 
     /**
-     * Ticks player storage before ticking each registered connection for the current
-     * server tick. Callers must coordinate membership changes because this iteration
-     * uses the mutable player map directly.
+     * Ticks player storage before ticking each registered connection on the
+     * server main thread.
      */
     public void tick(long currentTick) {
+        ThreadGuard.ensureServerThread("AllayPlayerManager.tick");
         this.playerStorage.tick(currentTick);
         this.players.values().forEach(player -> ((AllayPlayer) player).tick(currentTick));
     }
@@ -146,6 +173,42 @@ public class AllayPlayerManager implements PlayerManager {
     @UnmodifiableView
     public Map<UUID, Player> getPlayers() {
         return Collections.unmodifiableMap(players);
+    }
+
+    /**
+     * Returns an online or cached identity without performing player-storage access.
+     * A {@code null} result means the UUID is not in bounded memory; an asynchronous
+     * lookup can still find a persistent player record.
+     */
+    public OfflinePlayer getOfflinePlayer(UUID uuid) {
+        return offlinePlayerRegistry.getOfflinePlayer(uuid);
+    }
+
+    /**
+     * Returns a unique online or cached identity with an exact original-name match.
+     * Matching is case-sensitive, and ambiguous or uncached names return
+     * {@code null} without reading storage.
+     */
+    public OfflinePlayer getOfflinePlayer(String name) {
+        return offlinePlayerRegistry.getOfflinePlayer(name);
+    }
+
+    /**
+     * Resolves a UUID from memory or schedules lightweight storage lookup away from
+     * the caller. The future contains {@code null} when neither memory nor storage
+     * contains the identity; identity-index failures complete it exceptionally.
+     */
+    public CompletableFuture<OfflinePlayer> getOfflinePlayerAsync(UUID uuid) {
+        return offlinePlayerRegistry.getOfflinePlayerAsync(uuid);
+    }
+
+    /**
+     * Resolves an exact name from memory or schedules lightweight storage lookup
+     * away from the caller. Ambiguous names and missing player files produce
+     * {@code null}; storage errors complete the returned future exceptionally.
+     */
+    public CompletableFuture<OfflinePlayer> getOfflinePlayerAsync(String name) {
+        return offlinePlayerRegistry.getOfflinePlayerAsync(name);
     }
 
     /**
@@ -268,7 +331,7 @@ public class AllayPlayerManager implements PlayerManager {
 
         banInfo.bannedIps().add(ip);
         players.values().stream()
-                .filter(player -> AllayStringUtils.fastTwoPartSplit(player.getSocketAddress().toString().substring(1), ":", "")[0].equals(ip))
+                .filter(player -> AllayNetworkInterface.extractIp(player.getSocketAddress()).equals(ip))
                 .forEach(player -> player.disconnect(TrKeys.ALLAY_DISCONNECT_BANIP));
 
         return true;
@@ -443,20 +506,27 @@ public class AllayPlayerManager implements PlayerManager {
 
     /**
      * Registers a spawned player under its persistent UUID and announces its
-     * membership to other players. The caller must provide initialized login data
-     * and a controlled entity; synchronization serializes this registration against
-     * other add and remove calls.
+     * membership to other players without holding a coarse manager lock across
+     * network or event callbacks.
      *
      * <p>
-     * A duplicate UUID replaces the old map entry before the old connection is
-     * disconnected. That ordering lets identity-checked removal preserve the new
-     * connection. The method updates advertisements and message-channel membership
-     * before broadcasting the list addition; the joining client receives its
-     * complete player list later during full-join synchronization.
+     * A duplicate UUID atomically replaces the prior map entry via
+     * {@link ConcurrentHashMap#put(Object, Object)} before the displaced
+     * connection is disconnected, ensuring its identity-checked removal preserves
+     * the new connection.
+     * The joining UUID and exact login name also enter the bounded identity cache;
+     * its sidecar update is submitted asynchronously and never delays registration.
      */
-    public synchronized void addPlayer(Player player) {
-        var previous = this.players.put(player.getLoginData().getUuid(), player);
-        if (previous != null) {
+    public void addPlayer(Player player) {
+        var uuid = player.getLoginData().getUuid();
+        var previous = this.players.put(uuid, player);
+        this.players.computeIfPresent(uuid, (key, current) -> {
+            if (current == player) {
+                this.offlinePlayerRegistry.rememberOnlinePlayer(player);
+            }
+            return current;
+        });
+        if (previous != null && previous != player) {
             // Disconnect the displaced connection after publishing the replacement; its identity-checked
             // removal must not delete the newly registered connection with the same UUID.
             previous.disconnect(TrKeys.MC_DISCONNECTIONSCREEN_BODY_LOGGEDINELSEWHERE);
@@ -470,19 +540,24 @@ public class AllayPlayerManager implements PlayerManager {
     }
 
     /**
-     * Removes a disconnected player's memberships and saves its final data when its
-     * previous state reached spawning. The current map entry is removed only when it
-     * still refers to this connection, preserving a replacement connection with the
-     * same UUID.
+     * Removes a disconnected player's memberships and persists its final data
+     * when its previous state reached spawning. Atomic two-argument
+     * {@link ConcurrentHashMap#remove(Object, Object)} deletes the map entry only
+     * when it still points to {@code player}, preserving any replacement login
+     * without holding a lock across quit events, mailbox waits, or disk I/O.
      *
      * <p>
-     * The quit event controls the departure message, then message-channel removal
-     * and dimension removal are requested before storage saving and player-list
-     * removal broadcast. Dimension removal may queue entity work, so saving does not
-     * wait for its callback. Earlier exceptions can interrupt this sequence; the
-     * method does not roll back already completed cleanup.
+     * After firing {@link PlayerQuitEvent} and detaching message-channel
+     * membership, runtime off-thread disconnects defer {@code savePlayerData} to
+     * the dimension removal callback so NBT serialization observes a detached
+     * entity. Server shutdown waits up to five seconds for that callback; timeout,
+     * interruption, or callback failure is logged before the final save attempt.
+     * Unsupported dimension implementations are logged and skipped for
+     * detachment, while the final player-data save still proceeds.
+     * Existing {@link OfflinePlayer} views observe the removal through the same
+     * concurrent UUID map and do not retain this connection instance.
      */
-    public synchronized void removePlayer(Player player) {
+    public void removePlayer(Player player) {
         var server = Server.getInstance();
         server.sendTranslatable(TrKeys.ALLAY_NETWORK_CLIENT_DISCONNECTED, player.getSocketAddress().toString());
 
@@ -490,8 +565,7 @@ public class AllayPlayerManager implements PlayerManager {
         // to clean up here; earlier disconnects skip this player-data save path.
         if (player.getLastClientState().ordinal() >= ClientState.SPAWNED.ordinal()) {
             var uuid = player.getLoginData().getUuid();
-            if (this.players.get(uuid) == player) {
-                this.players.remove(uuid);
+            if (this.players.remove(uuid, player)) {
                 updatePlayerCount();
             }
 
@@ -508,11 +582,52 @@ public class AllayPlayerManager implements PlayerManager {
             // Request dimension-level removal so its player set and chunk loader are cleaned up along
             // with the entity, rather than removing only the entity manager entry.
             var dimension = entity.getDimension();
-            if (dimension != null) {
-                ((AllayDimension) dimension).removePlayer(player);
+            if (dimension instanceof AllayDimension allayDimension) {
+                boolean serverRunning = server.getState() == ServerState.RUNNING;
+                boolean worldRunning = allayDimension.getWorld().getState() == WorldState.RUNNING;
+                if (serverRunning && worldRunning && !ThreadGuard.isInDimensionContext(allayDimension)) {
+                    // Defer player-data serialization to the dimension removal callback so
+                    // network disconnect threads do not read entity NBT during an active tick.
+                    allayDimension.removePlayer(player, () -> this.playerStorage.savePlayerData(player));
+                } else if (!ThreadGuard.isInDimensionContext(allayDimension) && worldRunning) {
+                    // Server shutdown closes playerStorage before worldPool. Await dimension
+                    // detachment here so the final save observes a detached entity before teardown.
+                    var detached = new CompletableFuture<Void>();
+                    allayDimension.removePlayer(player, () -> detached.complete(null));
+                    try {
+                        detached.get(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException exception) {
+                        Thread.currentThread().interrupt();
+                        log.error(
+                                "Interrupted while waiting for player detachment before saving {}",
+                                player.getOriginName(),
+                                exception
+                        );
+                    } catch (ExecutionException exception) {
+                        log.error(
+                                "Player detachment failed before saving {}",
+                                player.getOriginName(),
+                                exception.getCause()
+                        );
+                    } catch (TimeoutException exception) {
+                        log.error(
+                                "Timed out waiting for player detachment before saving {}",
+                                player.getOriginName(),
+                                exception
+                        );
+                    }
+                    this.playerStorage.savePlayerData(player);
+                } else {
+                    allayDimension.removePlayer(player);
+                    this.playerStorage.savePlayerData(player);
+                }
+            } else {
+                if (dimension != null) {
+                    log.warn("Skipping player detachment for {} from unsupported dimension implementation {}",
+                            player.getOriginName(), dimension.getClass().getName());
+                }
+                this.playerStorage.savePlayerData(player);
             }
-            
-            this.playerStorage.savePlayerData(player);
             broadcastPlayerListChange(player, false);
         }
 
@@ -539,9 +654,13 @@ public class AllayPlayerManager implements PlayerManager {
      * and this updates advertisements rather than enforcing a connection limit.
      */
     protected void updatePlayerCount() {
-        var count = this.players.size();
-        for (var iface : networkManager.getInterfaces()) {
-            ((AllayNetworkInterface) iface).setPlayerCount(count);
+        synchronized (playerCountLock) {
+            // Serialize size inspection with network advertisement updates so concurrent
+            // joins and quits cannot publish a stale count over a newer change.
+            var count = this.players.size();
+            for (var iface : networkManager.getInterfaces()) {
+                ((AllayNetworkInterface) iface).setPlayerCount(count);
+            }
         }
     }
 
