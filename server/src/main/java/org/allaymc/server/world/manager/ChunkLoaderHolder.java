@@ -15,15 +15,15 @@ import org.allaymc.api.world.chunk.Chunk;
 import org.allaymc.api.world.chunk.ChunkLoader;
 import org.allaymc.api.world.manager.ChunkManager;
 import org.allaymc.server.AllayServer;
+import org.allaymc.server.concurrent.Channel;
+import org.allaymc.server.concurrent.ChannelWorker;
 import org.joml.Vector3i;
 
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.allaymc.server.ServerSettings.WorldSettings.ChunkSendingStrategy.ASYNC;
 
@@ -38,11 +38,10 @@ import static org.allaymc.server.ServerSettings.WorldSettings.ChunkSendingStrate
  * A missing chunk at the queue head delays farther requests, preserving the
  * existing center-first admission policy. Actual players receive chunk data
  * synchronously or through an optional sender thread; other loaders still
- * acquire residency membership without network delivery. The sent set records
- * admission rather than confirmed client receipt, and asynchronous batching
- * does not preserve the synchronous distance sort. This holder is not
- * thread-safe, and radius changes alone do not trigger a region rebuild until
- * movement changes the loader's chunk position.
+ * acquire residency membership without network delivery. A delivery lock orders
+ * asynchronous callbacks against viewer removal, preventing late entity spawns
+ * after cleanup queues despawns. Radius changes alone do not trigger a region
+ * rebuild until movement changes the loader's chunk position.
  *
  * @author daoge_cmd
  */
@@ -77,10 +76,14 @@ public final class ChunkLoaderHolder {
     private final Comparator<Chunk> chunkDistanceComparator;
     /**
      * {@code sentChunks} stores hashes admitted for residency and delivery.
-     * Membership can precede asynchronous sender execution or actual client
-     * receipt.
+     * Its concurrent set lets the sender reject callbacks for removed chunks.
      */
-    private final LongOpenHashSet sentChunks;
+    private final Set<Long> sentChunks;
+    /**
+     * {@code deliveryLock} orders async delivery callbacks with viewer removal.
+     * Cleanup submits entity despawns only after earlier chunk spawns are queued.
+     */
+    private final Object deliveryLock;
     /**
      * {@code inRadiusChunks} holds the desired circular region from the last
      * chunk-position rebuild. Radius changes alone leave this set unchanged.
@@ -119,7 +122,8 @@ public final class ChunkLoaderHolder {
         this.player = chunkLoader instanceof EntityPlayer p && p.isActualPlayer() ? p.getController() : null;
         this.chunkDistanceComparatorHashed = new HashedChunkDistanceComparator();
         this.chunkDistanceComparator = new ChunkDistanceComparator();
-        this.sentChunks = new LongOpenHashSet();
+        this.sentChunks = ConcurrentHashMap.newKeySet();
+        this.deliveryLock = new Object();
         this.inRadiusChunks = new LongOpenHashSet();
         this.chunkSendingQueue = new LongArrayFIFOQueue((chunkLoader.getChunkLoadingRadius() * 2 + 1) * (chunkLoader.getChunkLoadingRadius() * 2 + 1));
         if (isActualPlayer() && AllayServer.getSettings().worldSettings().chunkSendingStrategy() == ASYNC) {
@@ -129,25 +133,23 @@ public final class ChunkLoaderHolder {
     }
 
     /**
-     * Detaches this loader from admitted chunks and removes their player views
-     * before stopping any sender. The sender is interrupted without joining, so
-     * an in-flight delivery may finish during cleanup and no completion signal
-     * is returned. Each cleanup phase starts only after the preceding one
-     * returns normally; a residency or player-view failure can therefore leave
-     * the sender running. The holder retains its tracking sets after removal,
-     * so this operation does not make the same holder ready for registration
-     * again.
+     * Stops and joins asynchronous delivery before detaching chunks and queuing
+     * entity despawns. Cancellation discards queued chunks, while joining waits
+     * for the active callback to finish submitting its entity traversal. Cleanup
+     * then removes residency and queues despawns, preserving mailbox order
+     * between spawn and removal work. Each phase starts only after the preceding
+     * one returns normally; failures can leave partial cleanup, and the holder
+     * cannot be registered again.
      */
     public void onRemoved() {
-        // Detach residency before removing player views and stopping background
-        // delivery; these steps are not atomic, and an already running send can
-        // overlap cleanup.
-        removeChunkLoaderInChunks(sentChunks);
-        if (isActualPlayer()) {
-            sentChunks.forEach(player::removeChunk);
-        }
         if (asyncChunkSender != null) {
             asyncChunkSender.stop();
+        }
+        removeChunkLoaderInChunks(sentChunks);
+        synchronized (deliveryLock) {
+            if (isActualPlayer()) {
+                sentChunks.forEach(player::removeChunk);
+            }
         }
     }
 
@@ -205,23 +207,24 @@ public final class ChunkLoaderHolder {
     }
 
     /**
-     * Detaches admitted chunks that no longer belong to the desired region. The
-     * set difference is a live view over sent and desired sets, so residency
-     * removal and player notifications occur before the sent set is mutated.
-     * Missing chunks are skipped during detachment. No network acknowledgment
-     * is awaited, and failures can leave only part of this removal sequence
-     * applied to the holder's state.
+     * Detaches admitted chunks that no longer belong to the desired region.
+     * Missing chunks are skipped during detachment. The sender and this method
+     * coordinate through {@code deliveryLock}: a callback either finishes and
+     * queues its entity traversal before cleanup queues despawns, or observes
+     * that the hash has left {@code sentChunks} and skips delivery. The set
+     * difference is consumed before mutation, and no client acknowledgment is
+     * awaited, so transport receipt is outside this ordering guarantee.
      */
     @SuppressWarnings("DataFlowIssue")
     private void removeOutOfRadiusChunks() {
         var difference = Sets.difference(sentChunks, inRadiusChunks);
         removeChunkLoaderInChunks(difference);
-        // The difference view depends on sentChunks; consume its player removals
-        // before mutating that backing set, or entries would disappear from the view.
-        if (isActualPlayer()) {
-            difference.forEach(player::removeChunk);
+        synchronized (deliveryLock) {
+            if (isActualPlayer()) {
+                difference.forEach(player::removeChunk);
+            }
+            sentChunks.removeAll(difference);
         }
-        sentChunks.removeAll(difference);
     }
 
     /**
@@ -271,11 +274,13 @@ public final class ChunkLoaderHolder {
      *
      * <p>
      * Each admitted chunk gains loader membership before player delivery.
-     * Synchronous delivery sorts the ready batch again, while asynchronous
-     * delivery enqueues map values without that sort; both paths add hashes to
-     * the sent set before client receipt is known. A sender must already exist
-     * when {@code ASYNC} is selected, and delivery failure does not roll back all
-     * preceding residency changes.
+     * Synchronous delivery sorts the ready batch again; asynchronous delivery
+     * records hashes before publishing callbacks, which recheck membership under
+     * {@code deliveryLock}. Recording first prevents a fast worker from rejecting
+     * a valid newly admitted chunk. Out-of-radius removal uses the same lock, so
+     * stale callbacks cannot queue entity spawns after their matching despawns.
+     * A sender must already exist when {@code ASYNC} is selected, and delivery
+     * failures do not roll back preceding residency changes.
      */
     private void sendQueuedChunks() {
         if (chunkSendingQueue.isEmpty()) {
@@ -299,17 +304,18 @@ public final class ChunkLoaderHolder {
             chunkReadyToSend.put(chunkHash, chunk);
         } while (!chunkSendingQueue.isEmpty() && sentChunkCount < chunkLoader.getChunkMaxSendCountPerTick());
 
+        boolean recordedBeforeAsyncDelivery = false;
         if (!chunkReadyToSend.isEmpty()) {
             if (isActualPlayer()) {
                 // Non-player loaders still retain chunk residency; only actual players
                 // enter this controller-specific delivery path after attachment.
                 var chunkSendingStrategy = AllayServer.getSettings().worldSettings().chunkSendingStrategy();
                 if (chunkSendingStrategy == ASYNC) {
-                    // Asynchronous submission records shared chunk references
-                    // before delivery completes; this map-value iteration does
-                    // not retain the distance order used by synchronous
-                    // sending.
-                    asyncChunkSender.addChunkToSendingQueue(chunkReadyToSend.values());
+                    synchronized (deliveryLock) {
+                        sentChunks.addAll(chunkReadyToSend.keySet());
+                        asyncChunkSender.addChunkToSendingQueue(chunkReadyToSend.values());
+                    }
+                    recordedBeforeAsyncDelivery = true;
                 } else {
                     // The ready map has no distance ordering, so synchronous delivery
                     // sorts again before invoking player callbacks for the admitted batch.
@@ -320,7 +326,24 @@ public final class ChunkLoaderHolder {
                 }
             }
 
-            sentChunks.addAll(chunkReadyToSend.keySet());
+            if (!recordedBeforeAsyncDelivery) {
+                sentChunks.addAll(chunkReadyToSend.keySet());
+            }
+        }
+    }
+
+    /**
+     * Delivers an admitted chunk only while its hash remains in the current
+     * sent set. The lock spans the player callback because {@code viewChunk}
+     * submits entity traversal to the dimension mailbox; cleanup takes the same
+     * lock before queuing despawns. This orders server-side viewer mutations but
+     * does not wait for client packet receipt or recover a rejected packet.
+     */
+    private void deliverAsyncChunk(Chunk chunk) {
+        synchronized (deliveryLock) {
+            if (sentChunks.contains(HashUtils.hashXZ(chunk.getX(), chunk.getZ()))) {
+                player.viewChunk(chunk);
+            }
         }
     }
 
@@ -342,87 +365,57 @@ public final class ChunkLoaderHolder {
     }
 
     /**
-     * {@code AsyncChunkSender} delivers admitted chunks from a blocking queue
-     * on one virtual thread.
-     * Shutdown discards queued work and interrupts the sender without waiting
-     * for an in-flight callback.
+     * {@code AsyncChunkSender} delivers admitted chunks from an unbounded
+     * {@link Channel} on one managed virtual-thread {@link ChannelWorker}.
+     * Stopping cancels queued chunks and waits for an in-flight delivery callback.
      */
     private class AsyncChunkSender {
 
         /**
-         * {@code chunkSendingQueue} retains shared chunks awaiting delivery.
-         * {@code stop()} discards queued entries without undoing the holder's
-         * {@code sentChunks} membership.
+         * {@code worker} owns the single-consumer chunk delivery channel and
+         * virtual thread; {@code stop()} discards queued entries and joins
+         * completion of any in-flight callback.
          */
-        private final BlockingQueue<Chunk> chunkSendingQueue;
-        /**
-         * {@code isRunning} publishes whether the sender should take another
-         * chunk. Clearing this flag does not cancel a callback already running.
-         */
-        private final AtomicBoolean isRunning;
-        /**
-         * {@code senderThread} performs virtual-thread delivery and receives
-         * interruption on {@code stop()}. The owning holder receives neither a
-         * join nor a completion future.
-         */
-        private final Thread senderThread;
+        private final ChannelWorker<Chunk> worker;
 
         /**
-         * Starts a virtual thread that takes queued chunks and delivers them
-         * through the captured player controller. The running flag is checked
-         * before each take, while interruption exits the thread without
-         * retrying the interrupted operation. Other delivery exceptions are not
-         * caught and can terminate the sender with queued work remaining.
-         * Construction assumes an actual player exists; the enclosing holder
-         * must call {@code stop()} when its registration ends.
+         * Starts a named virtual-thread worker that consumes admitted chunks
+         * and delivers them through the captured player controller. Per-chunk
+         * callback failures are logged by {@link ChannelWorker} so isolated
+         * encoding errors do not terminate subsequent chunk delivery.
          */
         public AsyncChunkSender() {
-            this.chunkSendingQueue = new LinkedBlockingQueue<>();
-            this.isRunning = new AtomicBoolean(true);
-            // The blocking queue separates manager admission from player
-            // delivery; only interruption is handled here, so other callback
-            // failures terminate this sender without draining its remaining
-            // work.
-            this.senderThread = Thread.ofVirtual().start(() -> {
-                while (isRunning.get()) {
-                    try {
-                        player.viewChunk(chunkSendingQueue.take());
-                    } catch (InterruptedException e) {
-                        // An interrupt is the sender's shutdown signal, so this
-                        // catch exits rather than requeuing the removed item or
-                        // waiting for another chunk.
-                        return;
-                    }
-                }
-            });
+            Channel<Chunk> channel = Channel.unbounded();
+            this.worker = ChannelWorker.start(
+                    "Async Chunk Sender #" + player.getOriginName(),
+                    true,
+                    channel,
+                    ChunkLoaderHolder.this::deliverAsyncChunk
+            );
         }
 
         /**
-         * Appends shared chunk references for later delivery by the sender
-         * thread. Submission neither waits for delivery nor checks the running
-         * flag, so callers must stop submitting when the holder is removed.
+         * Publishes shared chunk references for asynchronous delivery until the
+         * batch finishes or a closed channel rejects further entries.
          */
         public void addChunkToSendingQueue(Collection<Chunk> chunks) {
-            chunkSendingQueue.addAll(chunks);
+            var channel = worker.channel();
+            for (var chunk : chunks) {
+                if (!channel.trySend(chunk)) {
+                    // Stop iterating once stop() has closed the channel so post-removal
+                    // submissions cannot retain chunk references in a dead sender.
+                    break;
+                }
+            }
         }
 
         /**
-         * Requests termination by clearing the run flag, discarding queued
-         * chunks, and interrupting the sender. No join occurs, so callers
-         * cannot infer that a player callback already in progress has
-         * completed. A sender blocked in queue removal exits through its
-         * interruption handler, whereas a callback already running observes no
-         * forced rollback. Submissions do not inspect {@code isRunning}, so the
-         * owning holder must prevent new chunks from entering the queue once
-         * cleanup begins.
+         * Cancels queued delivery and interrupts the sender, then waits for any
+         * in-flight callback to finish before viewer cleanup can begin.
          */
         public void stop() {
-            // Clear the flag before discarding pending work and interrupting a
-            // blocked take; this ordering prevents normal continuation but
-            // cannot undo an already running delivery.
-            isRunning.set(false);
-            chunkSendingQueue.clear();
-            senderThread.interrupt();
+            worker.shutdownNow();
+            worker.join();
         }
     }
 

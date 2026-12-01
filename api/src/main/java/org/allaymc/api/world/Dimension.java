@@ -16,6 +16,7 @@ import org.allaymc.api.entity.interfaces.EntityXpOrb;
 import org.allaymc.api.entity.type.EntityTypes;
 import org.allaymc.api.eventbus.event.world.LightningStrikeEvent;
 import org.allaymc.api.item.ItemStack;
+import org.allaymc.api.math.MathUtils;
 import org.allaymc.api.math.position.Position3i;
 import org.allaymc.api.math.position.Position3ic;
 import org.allaymc.api.player.Player;
@@ -1071,13 +1072,14 @@ public interface Dimension extends TaskCreator {
 
     /**
      * Returns whether the height is valid and the selected horizontal chunk is
-     * loaded. Horizontal doubles are truncated toward zero before shifting, so
-     * negative fractional coordinates can select a different chunk from
-     * floor-based block lookup.
+     * loaded. Horizontal coordinates are floored before shifting, so negative
+     * fractional positions select the same containing chunk as block lookup.
      */
     default boolean isInWorld(double x, double y, double z) {
-        // Truncation maps a horizontal value such as -0.5 to block zero before chunk selection.
-        return isYInRange(y) && getChunkManager().isChunkLoaded((int) x >> 4, (int) z >> 4);
+        return isYInRange(y) && getChunkManager().isChunkLoaded(
+                MathUtils.blockToChunk(x),
+                MathUtils.blockToChunk(z)
+        );
     }
 
     /**

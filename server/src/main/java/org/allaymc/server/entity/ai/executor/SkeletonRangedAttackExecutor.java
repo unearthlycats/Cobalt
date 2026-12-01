@@ -25,9 +25,9 @@ import org.joml.Vector3d;
 /**
  * {@code SkeletonRangedAttackExecutor} performs species-appropriate ranged
  * skeleton combat using Allay's existing arrow entity, route finder, look controller, and memory system. It pursues
- * targets outside species-specific firing range or behind blocked sight, then removes route intent and horizontal
- * momentum while charging and firing at a visible target. A separate tracking range lets pursuit continue before the
- * target enters the firing band, and the close-range fallback preserves melee behavior.
+ * targets outside species-specific firing range or behind blocked sight, repositions between shots, and removes route
+ * intent and horizontal momentum while aiming at a visible target. A separate tracking range lets pursuit continue
+ * before the target enters the firing band, and the close-range fallback preserves melee behavior while retreating.
  *
  * <p>
  * Stray arrows receive a slower target effect through the hit pipeline where
@@ -46,6 +46,14 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
      * Route refresh displacement squared.
      */
     private static final double ROUTE_REFRESH_SQUARED = 16;
+    /**
+     * Lateral distance used to change firing position between shots.
+     */
+    private static final double BOW_STRAFE_DISTANCE = 2.0;
+    /**
+     * Horizontal distance maintained from targets during close-range fallback.
+     */
+    private static final double BOW_RETREAT_DISTANCE = 4.5;
 
     /**
      * Reused look target.
@@ -63,6 +71,14 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
      * Whether horizontal pursuit was already stopped for the current firing stance.
      */
     private boolean stationaryForShot;
+    /**
+     * Whether the active route is the one lateral move for the current cooldown.
+     */
+    private boolean repositioningBetweenShots;
+    /**
+     * Side selected for the next firing-interval reposition.
+     */
+    private boolean nextStrafeRight = true;
     /**
      * Shot or melee cooldown in entity ticks.
      */
@@ -166,6 +182,8 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
     public void onStart(EntityIntelligent skeleton) {
         routeTargetId = null;
         stationaryForShot = false;
+        repositioningBetweenShots = false;
+        nextStrafeRight = true;
         cooldownTicks = 0;
         chargeTicks = 0;
         setBowDraw(skeleton, false);
@@ -178,9 +196,9 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Resolves one valid target, pursues outside the preferred band, charges
-     * within line of sight, and fires or performs close melee fallback.
-     * Invalid targets and changed game modes clear route and look ownership.
+     * Resolves one valid target, pursues outside the preferred band, repositions during recovery, charges within line
+     * of sight, and fires or performs close melee fallback. Invalid targets and changed game modes clear route and
+     * look ownership.
      *
      * @param skeleton skeleton executing combat
      * @return true while this behavior remains active
@@ -223,14 +241,19 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
         if (!EntityPerception.hasLineOfSight(skeleton, target)
                 || distanceSquared > profile.range * profile.range) {
             resetCharge(skeleton);
+            repositioningBetweenShots = false;
             updateRoute(skeleton, targetId, targetLocation);
             return true;
         }
 
         if (distanceSquared <= MELEE_RANGE_SQUARED) {
             setBowDraw(skeleton, false);
-            clearRoute(skeleton);
-            stopHorizontalPursuit(skeleton);
+            if (profile == Profile.WITHER_SKELETON) {
+                clearRoute(skeleton);
+                stopHorizontalPursuit(skeleton);
+            } else {
+                updateRetreatRoute(skeleton, targetId, targetLocation);
+            }
             if (cooldownTicks == 0) {
                 chargeTicks++;
                 if (chargeTicks >= 8) {
@@ -242,17 +265,21 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
             return true;
         }
 
+        if (cooldownTicks > 0) {
+            setBowDraw(skeleton, false);
+            updateCooldownRepositionRoute(skeleton, targetId, targetLocation);
+            return true;
+        }
+
         clearRoute(skeleton);
         stopHorizontalPursuit(skeleton);
 
-        if (cooldownTicks == 0) {
-            setBowDraw(skeleton, profile != Profile.WITHER_SKELETON);
-            chargeTicks++;
-            if (chargeTicks >= 20) {
-                fireArrow(skeleton, livingTarget);
-                cooldownTicks = profile.cooldown;
-                resetCharge(skeleton);
-            }
+        setBowDraw(skeleton, profile != Profile.WITHER_SKELETON);
+        chargeTicks++;
+        if (chargeTicks >= 20) {
+            fireArrow(skeleton, livingTarget);
+            cooldownTicks = profile.cooldown;
+            resetCharge(skeleton);
         }
         return true;
     }
@@ -348,16 +375,91 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Retains a route only for target identity changes or meaningful 4-block movement.
+     * Retains a pursuit route only for target identity changes or meaningful 4-block movement, and leaves cooldown
+     * repositioning mode so a later visible firing interval can select its own destination.
      */
     private void updateRoute(EntityIntelligent skeleton, long targetId, Location3dc location) {
         stationaryForShot = false;
+        repositioningBetweenShots = false;
         if (routeTargetId == null || routeTargetId != targetId
                 || routeTarget.distanceSquared(location) >= ROUTE_REFRESH_SQUARED) {
             routeTarget.set(location.x(), location.y(), location.z());
             routeTargetId = targetId;
             EntityControlHelper.setRouteTarget(skeleton, routeTarget);
         }
+    }
+
+    /**
+     * Selects one lateral route during the recovery interval after a shot. The route is created once for the current
+     * target and alternates sides on subsequent cooldowns, so continuous AI ticks do not chase a moving offset or
+     * replace an unfinished path. A coincident horizontal target uses current body facing as its reference direction.
+     * The behavior clears this route when cooldown expires, so the Skeleton stops before its next charge and does not
+     * strafe while drawing.
+     */
+    private void updateCooldownRepositionRoute(EntityIntelligent skeleton, long targetId, Location3dc targetLocation) {
+        if (repositioningBetweenShots && routeTargetId != null && routeTargetId == targetId) {
+            return;
+        }
+
+        var skeletonLocation = skeleton.getLocation();
+        double dx = targetLocation.x() - skeletonLocation.x();
+        double dz = targetLocation.z() - skeletonLocation.z();
+        double horizontalLength = Math.sqrt(dx * dx + dz * dz);
+        if (horizontalLength < 1.0E-6) {
+            var facing = MathUtils.getDirectionVector(skeletonLocation.yaw(), 0);
+            dx = facing.x();
+            dz = facing.z();
+            horizontalLength = Math.sqrt(dx * dx + dz * dz);
+        }
+
+        double side = nextStrafeRight ? 1 : -1;
+        routeTarget.set(
+                skeletonLocation.x() - dz / horizontalLength * BOW_STRAFE_DISTANCE * side,
+                skeletonLocation.y(),
+                skeletonLocation.z() + dx / horizontalLength * BOW_STRAFE_DISTANCE * side
+        );
+        routeTargetId = targetId;
+        stationaryForShot = false;
+        repositioningBetweenShots = true;
+        nextStrafeRight = !nextStrafeRight;
+        EntityControlHelper.setRouteTarget(skeleton, routeTarget);
+    }
+
+    /**
+     * Selects a horizontal retreat point for a bow-using Skeleton inside melee distance. The desired point stays a
+     * fixed radius from the target and shares the Skeleton's current height; a zero horizontal separation falls back
+     * to body facing so overlapping entities still produce a valid route. Existing retreat routes refresh only after
+     * target identity or meaningful destination movement changes, preserving progress between behavior ticks.
+     */
+    private void updateRetreatRoute(EntityIntelligent skeleton, long targetId, Location3dc targetLocation) {
+        var skeletonLocation = skeleton.getLocation();
+        double awayX = skeletonLocation.x() - targetLocation.x();
+        double awayZ = skeletonLocation.z() - targetLocation.z();
+        double horizontalLength = Math.sqrt(awayX * awayX + awayZ * awayZ);
+        if (horizontalLength < 1.0E-6) {
+            var facing = MathUtils.getDirectionVector(skeletonLocation.yaw(), 0);
+            awayX = facing.x();
+            awayZ = facing.z();
+            horizontalLength = Math.sqrt(awayX * awayX + awayZ * awayZ);
+        }
+
+        var retreatTarget = new Vector3d(
+                targetLocation.x() + awayX / horizontalLength * BOW_RETREAT_DISTANCE,
+                skeletonLocation.y(),
+                targetLocation.z() + awayZ / horizontalLength * BOW_RETREAT_DISTANCE
+        );
+        stationaryForShot = false;
+        if (!repositioningBetweenShots
+                && routeTargetId != null
+                && routeTargetId == targetId
+                && routeTarget.distanceSquared(retreatTarget) < ROUTE_REFRESH_SQUARED) {
+            return;
+        }
+
+        routeTarget.set(retreatTarget);
+        routeTargetId = targetId;
+        repositioningBetweenShots = false;
+        EntityControlHelper.setRouteTarget(skeleton, routeTarget);
     }
 
     /**
@@ -387,15 +489,16 @@ public class SkeletonRangedAttackExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Removes the retained route target.
+     * Removes the retained route and clears its firing-interval mode.
      */
     private void clearRoute(EntityIntelligent skeleton) {
         EntityControlHelper.removeRouteTarget(skeleton);
         routeTargetId = null;
+        repositioningBetweenShots = false;
     }
 
     /**
-     * Resets local charge ticks.
+     * Resets local charge ticks and synchronizes the released bow state.
      */
     private void resetCharge(EntityIntelligent skeleton) {
         chargeTicks = 0;

@@ -9,10 +9,12 @@ import org.allaymc.api.block.type.BlockState;
 import org.allaymc.api.eventbus.event.CancellableEvent;
 
 /**
- * {@code BlockPlaceEvent} represents a proposed block state write in a dimension,
- * including replacements initiated without a player. The inherited block describes
+ * {@code BlockPlaceEvent} represents a proposed non-air block write in a dimension,
+ * including placements initiated without a player. The inherited block describes
  * the incoming state and position, while {@code blockStateReplaced} records the
- * outgoing state; cancellation prevents that write.
+ * outgoing state; air writes are removals and do not dispatch this event.
+ * {@code interactInfo} may be {@code null} when no player interaction initiated
+ * the placement, so listeners must not assume player context is always present.
  *
  * @author daoge_cmd
  */

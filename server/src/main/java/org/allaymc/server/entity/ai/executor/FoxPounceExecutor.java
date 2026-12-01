@@ -25,7 +25,8 @@ import java.util.Objects;
 /**
  * {@code FoxPounceExecutor} coordinates fox prey pursuit, pouncing, landing recovery, and close-range melee. The
  * {@code FoxPreySensor} supplies prey or food targets, while this executor owns movement, facing, pose metadata, and
- * attack timing.
+ * attack timing. Facing retains continuous yaw values across signed boundaries so movement packets preserve the short
+ * turn selected by the executor.
  *
  * <p>
  * Prey inside six blocks is approached slowly with Bedrock stalking metadata, while collision-box separation
@@ -547,8 +548,14 @@ public class FoxPounceExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Turns the fox's body toward prey by at most twelve degrees per tick while preserving position and pitch. The
-     * look controller independently smooths head yaw, so both model directions converge without a rotation snap.
+     * Turns the Fox body toward prey by at most twelve degrees per tick while preserving position and pitch. The look
+     * controller independently smooths head yaw, so both model directions converge without a rotation snap.
+     *
+     * <p>
+     * Only the target-relative difference is normalized; the applied step is added to the existing yaw without
+     * normalization. Entity location and movement packets retain that continuous value, so a crossing from
+     * {@code 179} to {@code 181} is encoded as two degrees rather than almost a full turn. This keeps pounce facing
+     * consistent with the shared head-yaw controller.
      */
     private static void faceTarget(EntityIntelligent fox, Location3dc targetLocation) {
         var location = fox.getLocation();
@@ -557,12 +564,13 @@ public class FoxPounceExecutor implements BehaviorExecutor {
             return;
         }
 
-        double difference = wrapDegrees(MathUtils.getYawFromVector(direction) - location.yaw());
+        double difference = wrapYawDifference(MathUtils.getYawFromVector(direction) - location.yaw());
         double step = Math.max(-12.0, Math.min(12.0, difference));
         if (Math.abs(step) > 0.001) {
+            // Avoid movement broadcasts for sub-millidegree yaw changes.
             fox.trySetLocation(new Location3d(
                     location.x(), location.y(), location.z(), location.pitch(),
-                    wrapDegrees(location.yaw() + step), location.dimension()
+                    location.yaw() + step, location.dimension()
             ));
         }
     }
@@ -595,9 +603,9 @@ public class FoxPounceExecutor implements BehaviorExecutor {
     }
 
     /**
-     * Wraps an angle into the half-open interval from negative 180 through positive 180 degrees.
+     * Normalizes a yaw difference into the signed interval used to choose the shortest turn.
      */
-    private static double wrapDegrees(double angle) {
+    private static double wrapYawDifference(double angle) {
         double wrapped = angle % 360.0;
         if (wrapped >= 180.0) {
             wrapped -= 360.0;

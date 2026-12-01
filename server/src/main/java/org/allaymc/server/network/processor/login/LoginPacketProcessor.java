@@ -18,13 +18,15 @@ import org.cloudburstmc.protocol.bedrock.util.EncryptionUtils;
 import java.util.regex.Pattern;
 
 /**
- * {@code LoginPacketProcessor} validates decoded login identity, access policy,
- * name, and skin before completing login or beginning encryption negotiation.
- * Decoding and name checks are overridable for client variants, while the shared
- * validation sequence uses the decoded identity for whitelist, ban, and duplicate
- * connection decisions. The selected wire protocol can retain multiple codecs;
- * international {@code v2168} clients reporting the base game version select its
- * base codec before later login packets are sent.
+ * {@code LoginPacketProcessor} validates decoded login identity, transport
+ * identity binding, access policy, name, and skin before completing login or
+ * beginning encryption negotiation. Decoding and name checks are overridable
+ * for client variants, while the shared validation sequence verifies transport
+ * binding through {@code AllayNetworkInterface.verifyLoginIdentity} before
+ * codec selection and uses the decoded identity for whitelist, ban, and
+ * duplicate connection decisions. The selected wire protocol can retain
+ * multiple codecs; international {@code v2168} clients reporting the base game
+ * version select its base codec before later login packets are sent.
  *
  * <p>
  * Login data is stored before access checks, and a matching existing connection
@@ -34,7 +36,9 @@ import java.util.regex.Pattern;
  * submission after listener rejection; this handler does not check submission
  * or delivery before enabling the cipher. Setup errors disconnect this
  * connection without restoring earlier login data, encryption flags, or a
- * previously displaced connection. Disabling encryption delegates completion
+ * previously displaced connection. Disabling encryption in server settings or
+ * using a transport whose {@code supportsNetworkEncryption} returns
+ * {@code false} (such as DTLS-encrypted NetherNet) delegates completion
  * immediately instead of waiting for a handshake packet.
  *
  * @author daoge_cmd
@@ -51,9 +55,10 @@ public class LoginPacketProcessor extends ILoginPacketProcessor<LoginPacket> {
 
     /**
      * Validates this connection's decoded login data and starts its next login
-     * phase. Decode failure or an unavailable required codec disconnects before
-     * storing login data; access, authentication, name, and skin checks follow
-     * storage and can also disconnect.
+     * phase. Decode failure, rejected transport identity binding, or an
+     * unavailable required codec disconnects before storing login data; access,
+     * authentication, name, and skin checks follow storage and can also
+     * disconnect.
      *
      * <p>
      * A duplicate identity displaces the existing connection only when device
@@ -62,8 +67,9 @@ public class LoginPacketProcessor extends ILoginPacketProcessor<LoginPacket> {
      * and login waits for acknowledgement. The send path can reject the packet
      * without throwing; this handler still enables encryption without checking
      * submission or delivery. The setup catch disconnects after any earlier effects
-     * without resetting the encryption flag. With encryption disabled,
-     * {@code completeLogin} runs directly and owns its final admission decisions.
+     * without resetting the encryption flag. When encryption is disabled in server
+     * settings or unsupported by the source transport, {@code completeLogin} runs
+     * directly and owns its final admission decisions.
      */
     @Override
     public void handle(Player player, LoginPacket packet) {
@@ -72,6 +78,11 @@ public class LoginPacketProcessor extends ILoginPacketProcessor<LoginPacket> {
         if (loginData == null) {
             log.warn("Failed to decode login packet received from {}. The client will be disconnected", player.getSocketAddress());
             player.disconnect();
+            return;
+        }
+
+        if (!allayPlayer.getSourceInterface().verifyLoginIdentity(allayPlayer, loginData)) {
+            player.disconnect(TrKeys.MC_DISCONNECTIONSCREEN_NOTAUTHENTICATED);
             return;
         }
 
@@ -125,7 +136,8 @@ public class LoginPacketProcessor extends ILoginPacketProcessor<LoginPacket> {
             }
         }
 
-        if (!AllayServer.getSettings().networkSettings().enableNetworkEncryption()) {
+        if (!AllayServer.getSettings().networkSettings().enableNetworkEncryption()
+                || !allayPlayer.getSourceInterface().supportsNetworkEncryption()) {
             allayPlayer.completeLogin();
             return;
         }

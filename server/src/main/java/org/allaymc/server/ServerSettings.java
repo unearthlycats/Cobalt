@@ -10,6 +10,8 @@ import org.allaymc.api.message.LangCode;
 import org.allaymc.api.player.GameMode;
 import org.allaymc.api.world.data.Difficulty;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -301,6 +303,116 @@ public class ServerSettings extends OkaeriConfig {
         @Comment("Recommended: 4096 for small servers, 8192-16384 for larger servers")
         @CustomKey("max-chunk-cache-blobs")
         private int maxChunkCacheBlobs = 4096;
+
+        /**
+         * Built-in transport enablement and NetherNet endpoint configuration.
+         */
+        private Transport transport = new Transport();
+
+        /**
+         * {@code Transport} groups configuration for the server's built-in
+         * RakNet and NetherNet transports. At least one transport must remain
+         * enabled for server construction to succeed.
+         */
+        @Getter
+        @Accessors(fluent = true)
+        public static class Transport extends OkaeriConfig {
+
+            /**
+             * NetherNet WebRTC transport configuration.
+             */
+            private Nethernet nethernet = new Nethernet();
+
+            /**
+             * RakNet UDP transport configuration.
+             */
+            private Raknet raknet = new Raknet();
+
+            /**
+             * {@code Nethernet} configures signaling, operator identity,
+             * advertised ICE addresses, and the UDP media endpoint.
+             */
+            @Getter
+            @Accessors(fluent = true)
+            public static class Nethernet extends OkaeriConfig {
+                /**
+                 * Whether the built-in NetherNet transport is created and started.
+                 */
+                private boolean enable = true;
+
+                /**
+                 * Path to the operator PEM keypair file, created automatically when absent.
+                 */
+                @CustomKey("identity-file")
+                private String identityFile = "keys/identity.pem";
+
+                /**
+                 * Operator domain embedded in NetherNet server identity assertions.
+                 */
+                @CustomKey("identity-domain")
+                private String identityDomain = "Allay";
+
+                /**
+                 * Explicit addresses advertised to NetherNet clients; empty uses automatic detection.
+                 */
+                @CustomKey("advertised-addresses")
+                @Comment("Addresses advertised to clients. Leave empty to use automatically detected addresses.")
+                private List<String> advertisedAddresses = new ArrayList<>();
+
+                /**
+                 * TCP signaling port, or {@code 0} to reuse {@code network-settings.port}.
+                 */
+                @CustomKey("signaling-port")
+                @Comment("HTTP signaling port. Set to 0 to use network-settings.port.")
+                private int signalingPort = 0;
+
+                /**
+                 * UDP ICE media port, or {@code 0} for automatic port selection.
+                 */
+                @CustomKey("media-port")
+                @Comment("UDP media port. Set to 0 to automatically select the port after RakNet ports.")
+                private int mediaPort = 0;
+
+                /**
+                 * Optional HTTPS certificate and private-key paths for signaling.
+                 */
+                private Https https = new Https();
+
+                /**
+                 * {@code Https} holds optional PEM paths; both certificate and
+                 * private key must be configured together or both left unset.
+                 */
+                @Getter
+                @Accessors(fluent = true)
+                public static class Https extends OkaeriConfig {
+
+                    /**
+                     * PEM certificate path for HTTPS signaling, or {@code null} for HTTP.
+                     */
+                    @CustomKey("certificate-file")
+                    private String certificateFile;
+
+                    /**
+                     * PEM private-key path for HTTPS signaling, or {@code null} for HTTP.
+                     */
+                    @CustomKey("private-key-file")
+                    private String privateKeyFile;
+                }
+            }
+
+            /**
+             * {@code Raknet} controls whether the built-in RakNet UDP
+             * transport is created and started.
+             */
+            @Getter
+            @Accessors(fluent = true)
+            public static class Raknet extends OkaeriConfig {
+                /**
+                 * Whether the built-in RakNet transport is created and started.
+                 */
+                private boolean enable = true;
+            }
+        }
 
         /**
          * {@code CompressionAlgorithm} identifies the packet compression requested

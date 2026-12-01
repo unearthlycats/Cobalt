@@ -3,17 +3,21 @@ package org.allaymc.server.network.protocol.v766;
 import org.allaymc.api.block.type.BlockTypes;
 import org.allaymc.api.entity.EntityInitInfo;
 import org.allaymc.api.entity.ai.memory.MemoryTypes;
+import org.allaymc.api.entity.component.EntityHeadYawComponent;
 import org.allaymc.api.entity.interfaces.EntityIntelligent;
 import org.allaymc.api.entity.type.EntityTypes;
 import org.allaymc.api.world.Dimension;
 import org.allaymc.server.network.protocol.ProtocolData;
 import org.allaymc.testutils.AllayTestExtension;
 import org.cloudburstmc.protocol.bedrock.data.entity.EntityFlag;
+import org.cloudburstmc.protocol.bedrock.packet.MoveEntityAbsolutePacket;
 import org.joml.Vector3dc;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -22,7 +26,8 @@ import static org.mockito.Mockito.when;
 
 /**
  * {@code PacketEncoderSkeletonMetadataTest} verifies the Bedrock bow-use and ranged-facing flags follow Skeleton
- * charge memory. It also protects Wither Skeletons from inheriting the bow-specific presentation.
+ * charge memory, and that movement retains continuous head yaw across signed boundaries. It also protects Wither
+ * Skeletons from inheriting the bow-specific presentation.
  */
 @ExtendWith(AllayTestExtension.class)
 class PacketEncoderSkeletonMetadataTest {
@@ -84,6 +89,26 @@ class PacketEncoderSkeletonMetadataTest {
 
         assertFalse(encoder.encodeEntityMetadata(skeleton).getFlag(EntityFlag.USING_ITEM));
         assertFalse(encoder.encodeEntityMetadata(skeleton).getFlag(EntityFlag.FACING_TARGET_TO_RANGE_ATTACK));
+    }
+
+    /**
+     * Encodes a Skeleton head angle just beyond the signed boundary as movement. The packet must retain the continuous
+     * value, because replacing 181 degrees with negative 179 degrees would expose an almost full-turn delta.
+     */
+    @Test
+    void movementPacketPreservesContinuousHeadYawAcrossBoundary() {
+        var skeleton = EntityTypes.SKELETON.createEntity(
+                EntityInitInfo.builder().dimension(dimension()).build()
+        );
+        ((EntityHeadYawComponent) skeleton).setHeadYaw(181.0);
+        var encoder = new PacketEncoder_v766(mock(ProtocolData.class));
+
+        var packet = assertInstanceOf(
+                MoveEntityAbsolutePacket.class,
+                encoder.encodeEntityLocation(skeleton, skeleton.getLocation(), false, false)
+        );
+
+        assertEquals(181.0, packet.getRotation().getZ(), 0.001);
     }
 
     /**

@@ -11,6 +11,7 @@ import org.allaymc.updater.item.ItemStateUpdater_1_26_50;
 import org.cloudburstmc.protocol.bedrock.codec.BedrockCodec;
 import org.cloudburstmc.protocol.bedrock.codec.v818.Bedrock_v818;
 import org.cloudburstmc.protocol.bedrock.codec.v2193.Bedrock_v2193;
+import org.cloudburstmc.protocol.bedrock.codec.v2225.Bedrock_v2225;
 
 /**
  * {@code ProtocolInfo} exposes the feature baseline, state-format versions, and
@@ -60,7 +61,7 @@ public final class ProtocolInfo {
 
     /**
      * Returns the latest international codec from the installed registry.
-     * Before default registry installation, the built-in {@code Bedrock_v2193}
+     * Before default registry installation, the built-in {@code Bedrock_v2225}
      * codec supplies a bootstrap result for advertisement and version queries.
      * The installed registry determines all subsequent results.
      *
@@ -72,7 +73,7 @@ public final class ProtocolInfo {
         }
         // Advertisements can request a version before registry installation;
         // retain a bootstrap codec until registered international bounds are available.
-        return Bedrock_v2193.CODEC;
+        return Bedrock_v2225.CODEC;
     }
 
     /**

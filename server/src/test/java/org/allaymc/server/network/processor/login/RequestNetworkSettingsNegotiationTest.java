@@ -5,6 +5,7 @@ import org.allaymc.server.ServerSettings;
 import org.allaymc.server.network.protocol.ClientVariant;
 import org.allaymc.server.network.protocol.ProtocolRegistry;
 import org.allaymc.server.network.protocol.ProtocolSession;
+import org.allaymc.server.network.protocol.v2225.Protocol_v2225;
 import org.allaymc.server.player.AllayPlayer;
 import org.allaymc.testutils.AllayTestExtension;
 import org.cloudburstmc.protocol.bedrock.BedrockPeer;
@@ -166,6 +167,36 @@ class RequestNetworkSettingsNegotiationTest {
         order.verify(protocolSession).sendImmediatelyAndGet(eq(player), sentPacket.capture());
         order.verify(bedrockSession).setCompression(PacketCompressionAlgorithm.SNAPPY);
         assertEquals(PacketCompressionAlgorithm.ZLIB, sentPacket.getValue().getCompressionAlgorithm());
+    }
+
+    /**
+     * Requests international protocol 2225 and completes network-settings
+     * negotiation. The exact v2225 protocol must be installed before compression
+     * is enabled for the session.
+     */
+    @Test
+    void negotiatesTheV2225InternationalProtocol() {
+        var protocol = ProtocolRegistry.getDefault().resolve(ClientVariant.INTERNATIONAL, 2225);
+        assertInstanceOf(Protocol_v2225.class, protocol);
+        var request = new RequestNetworkSettingsPacket();
+        request.setProtocolVersion(2225);
+        var replacement = new NetworkSettingsPacket();
+        replacement.setCompressionAlgorithm(PacketCompressionAlgorithm.SNAPPY);
+        var settings = internationalNetworkSettings();
+
+        when(player.getSession()).thenReturn(bedrockSession);
+        when(player.installProtocol(protocol)).thenReturn(true);
+        when(player.getProtocolSession()).thenReturn(protocolSession);
+        when(protocolSession.sendImmediatelyAndGet(eq(player), any(NetworkSettingsPacket.class)))
+                .thenReturn(replacement);
+
+        try (MockedStatic<AllayServer> allayServer = mockStatic(AllayServer.class)) {
+            allayServer.when(AllayServer::getSettings).thenReturn(settings);
+            new InternationalProcessor().handle(player, request);
+        }
+
+        verify(player).installProtocol(protocol);
+        verify(bedrockSession).setCompression(PacketCompressionAlgorithm.SNAPPY);
     }
 
     /**

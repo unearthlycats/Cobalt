@@ -451,6 +451,37 @@ public class MathTest {
         }
 
         /**
+         * Derives yaw from a vector along negative {@code z}. The rear direction must retain
+         * its signed half-turn instead of depending on an inverse-sine quadrant branch.
+         */
+        @Test
+        void testGetYawFromVectorNegativeZ() {
+            assertEquals(-180, MathUtils.getYawFromVector(new Vector3d(0, 0, -1)), 0.01);
+        }
+
+        /**
+         * Converts each cardinal horizontal vector to its signed yaw. The results protect the positive-Z reference and
+         * both lateral signs alongside the negative-Z half-turn.
+         */
+        @Test
+        void testGetYawFromVectorCardinalDirections() {
+            assertEquals(-90, MathUtils.getYawFromVector(new Vector3d(1, 0, 0)), 0.01);
+            assertEquals(90, MathUtils.getYawFromVector(new Vector3d(-1, 0, 0)), 0.01);
+            assertEquals(0, MathUtils.getYawFromVector(new Vector3d(0, 0, 1)), 0.01);
+            assertEquals(-180, MathUtils.getYawFromVector(new Vector3d(0, 0, -1)), 0.01);
+        }
+
+        /**
+         * Derives yaw for mirrored vectors in the rear hemisphere. Both results must remain
+         * canonical signed angles so consumers can interpolate across the zero boundary.
+         */
+        @Test
+        void testGetYawFromVectorRearQuadrantsAreSigned() {
+            assertEquals(-135, MathUtils.getYawFromVector(new Vector3d(1, 0, -1)), 0.01);
+            assertEquals(135, MathUtils.getYawFromVector(new Vector3d(-1, 0, -1)), 0.01);
+        }
+
+        /**
          * Derives pitch from a zero-length vector. The result must be zero, protecting the
          * fallback that avoids dividing by a zero magnitude during angle conversion.
          */

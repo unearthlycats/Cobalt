@@ -686,10 +686,10 @@ public class EntityBaseComponentImpl implements EntityBaseComponent, ComponentLi
 
     /**
      * Copies a replacement placement and reconciles viewers when derived chunk
-     * coordinates change. Old and new chunk indices use integer truncation
-     * before shifting, and the component event and location copy occur before
-     * viewer membership is compared. Equal chunk indices return immediately,
-     * even if dimensions differ.
+     * coordinates change. Old and new chunk indices use floor-based block
+     * conversion before shifting, and the component event and location copy
+     * occur before viewer membership is compared. Equal chunk indices return
+     * immediately, even if dimensions differ.
      *
      * <p> For changed indices, loaders present only in the old chunk lose
      * presentation and loaders present only in the new chunk gain it. Shared
@@ -699,10 +699,10 @@ public class EntityBaseComponentImpl implements EntityBaseComponent, ComponentLi
      * in place.
      */
     protected void setLocation(Location3dc newLoc, boolean calculateFallDistance) {
-        var oldChunkX = (int) this.location.x() >> 4;
-        var oldChunkZ = (int) this.location.z() >> 4;
-        var newChunkX = (int) newLoc.x() >> 4;
-        var newChunkZ = (int) newLoc.z() >> 4;
+        var oldChunkX = MathUtils.blockToChunk(this.location.x());
+        var oldChunkZ = MathUtils.blockToChunk(this.location.z());
+        var newChunkX = MathUtils.blockToChunk(newLoc.x());
+        var newChunkZ = MathUtils.blockToChunk(newLoc.z());
         var oldDimension = this.location.dimension();
         var newDimension = newLoc.dimension();
         setLocationWithoutChunkCheck(newLoc, calculateFallDistance);

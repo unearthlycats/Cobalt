@@ -15,6 +15,7 @@ import org.allaymc.api.entity.ai.route.RouteFinder;
 import org.allaymc.api.entity.ai.sensor.Sensor;
 import org.allaymc.api.entity.interfaces.EntityIntelligent;
 import org.allaymc.api.server.Server;
+import org.allaymc.server.concurrent.Channel;
 import org.allaymc.server.entity.ai.memory.MemoryStorageImpl;
 import org.joml.Vector3d;
 import org.joml.Vector3dc;
@@ -31,13 +32,14 @@ import java.util.*;
  * priority-only arbitration, while explicit empty claims remain independent.
  *
  * <p>
- * AI processing queues sequential world work in {@code syncedActions}, which
- * the entity component drains during its sequential tick. Route searches run in
- * the server's virtual thread pool, while AI ticks consume published nodes and
- * advance movement segments before controllers run. Each published route is
- * tied to the move-target reference and a coordinate snapshot; a changed
- * target or explicit refresh discards old nodes before controllers can follow
- * them, while valid paths remain in use until exhausted.
+ * AI processing publishes sequential world work to the multi-producer
+ * {@code syncedActions} channel, which the entity component drains during its
+ * sequential tick. Route searches run in the server's virtual thread pool,
+ * while AI ticks consume published nodes and advance movement segments before
+ * controllers run. Each route is tied to the move-target reference and a
+ * coordinate snapshot; a changed target or explicit refresh discards old nodes
+ * before controllers can follow them, while valid paths remain in use until
+ * exhausted.
  *
  * <p>
  * An asynchronous result must still match the captured target reference,
@@ -222,11 +224,10 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     protected transient EntityIntelligent entity;
 
     /**
-     * {@code syncedActions} retains deferred sequential work in insertion
-     * order. Parallel and sequential tick phases must coordinate access because
-     * the underlying {@code LinkedList} is not synchronized.
+     * {@code syncedActions} buffers deferred world mutations from concurrent
+     * producers for one sequential entity-tick consumer.
      */
-    protected final Queue<Runnable> syncedActions = new LinkedList<>();
+    protected final Channel<Runnable> syncedActions = Channel.unbounded();
 
     /**
      * Returns whether either active behavior set declares the supplied control.
@@ -276,27 +277,21 @@ public class BehaviorGroupImpl implements BehaviorGroup {
     }
 
     /**
-     * Queues an action for a later sequential entity tick. Callers must obey
-     * the parallel-to-sequential tick handoff because this queue provides no
-     * synchronization for unrelated producers or consumers. A queued {@code
-     * null} ends the current drain without running later entries during that
-     * invocation.
+     * Publishes a non-{@code null} action for execution during the sequential
+     * entity tick. The channel preserves producer order and supports concurrent
+     * producers; callers must not drain it outside the entity's sequential phase.
      */
     public void addSyncedAction(Runnable action) {
-        syncedActions.offer(action);
+        syncedActions.trySend(Objects.requireNonNull(action, "action"));
     }
 
     /**
-     * Runs queued actions in order during the sequential entity tick. An action
-     * is removed before invocation; if it throws, remaining actions stay queued
-     * and the failure propagates. A queued {@code null} is removed and ends
-     * that drain.
+     * Runs all currently buffered actions in FIFO order during the sequential
+     * entity tick. If an action throws, later actions remain queued and the
+     * failure propagates to the entity tick caller.
      */
     public void processSyncedActions() {
-        Runnable action;
-        while ((action = syncedActions.poll()) != null) {
-            action.run();
-        }
+        syncedActions.drainAll(Runnable::run);
     }
 
     /**

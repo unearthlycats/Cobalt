@@ -8,16 +8,36 @@ Each release is associated with a specific API version, and any changes to API w
 
 Unless otherwise specified, any version comparison below is the comparison of the server version, not the API version.
 
-# 0.15.0 (API 0.30.0) - Unreleased
+# 0.16.0 (API 0.31.0) - Unreleased
 
-<small>[Compare with 0.14.0](https://github.com/AllayMC/Allay/compare/0.14.0...HEAD)</small>
+<small>[Compare with 0.15.0](https://github.com/AllayMC/Allay/compare/0.15.0...HEAD)</small>
 
 ### Added
 
-- (API) Added `DamageContainer#setCriticalEligible(boolean)` to opt an attack out of
-  physics-derived critical scaling.
+- (API) Added `DamageContainer#setCriticalEligible(boolean)` to opt an attack out of physics-derived critical scaling.
 - (API) Added `BehaviorControl` claims for movement, look, target, and jump ownership, with explicit empty-claim
   arbitration and priority-based interruption of conflicting AI behaviors.
+- Added bundled Fox stalking and physics-synchronized pounce animations; resource-pack acceptance is required by default.
+
+### Fixed
+
+- AI behavior start, execution, stop, and interruption failures no longer leave scheduler controls permanently held;
+  cleanup errors remain visible alongside the original failure.
+- Flying mobs now use gravity-free physics and full-volume 3D route checks; steering accelerates, brakes, and yields to
+  sourced knockback. Ghasts keep distance from targets, and Phantoms pursue them in 3D.
+- Entity collision boxes now use packaged species dimensions, with baby scale restored from NBT before spawn, including
+  baby villagers.
+- Entity shutdown now closes spawn admission before its persistence snapshot, preventing late additions from escaping
+  the final save.
+- Fox prey acquisition and stalking now use a six-block radius, close prey enters melee, and pounce travel accounts
+  for physics and target bounds; stalking no longer applies pounce head tilt or vertical body bob.
+
+# 0.15.0 (API 0.30.0) - 2026/12/1
+
+<small>[Compare with 0.14.0](https://github.com/AllayMC/Allay/compare/0.14.0...0.15.0)</small>
+
+### Added
+
 - (API) Added `FormViewer.updateForm(Form)`, which redraws a form the viewer has open by sending it again with its
   form id.
 - (API) Added `@GenerateImpl` and the `processor` annotation-processor module to generate composed `*Impl` delegation
@@ -25,11 +45,15 @@ Unless otherwise specified, any version comparison below is the comparison of th
 - (API) Added the new vanilla block and item types, biome constants, stair corner and horizontal connection properties.
   Split `BlockPropertyTypes.GROWTH` into `GROWTH_2` and `GROWTH_8`; existing crop code uses `GROWTH_8`.
 - Added support for MCBE 1.26.40 and its 1.26.44 protocol hotfix.
-- Added support for MCBE 1.26.45 and 1.26.50.
+- Added support for MCBE 1.26.45, 1.26.50, and 1.26.60.
 - Added support for NetEase protocol v860 (Minecraft 1.21.124).
+- Added built-in NetherNet (WebRTC) transport support alongside RakNet, configurable under
+  `network-settings.transport` in `server-settings.yml` (HTTP/HTTPS signaling, UDP ICE media, operator identity key,
+  and independent `raknet`/`nethernet` enablement).
 - Updated the vanilla feature baseline to MCBE 1.26.50.
-- Added bundled Fox stalking and physics-synchronized pounce animations; resource-pack acceptance is required by default.
 - Introduced new multi version architecture (mvv2).
+- Added suspicious sand and suspicious gravel block behavior (falling and breaking without drops; brushing is not yet
+  implemented) (#1844).
 
 ### Changed
 
@@ -41,15 +65,9 @@ Unless otherwise specified, any version comparison below is the comparison of th
 
 ### Fixed
 
-- AI behavior start, execution, stop, and interruption failures no longer leave scheduler controls permanently held;
-  cleanup errors remain visible alongside the original failure.
-- Flying mobs now use gravity-free physics and full-volume 3D route checks; steering accelerates, brakes, and yields to
-  sourced knockback. Ghasts keep distance from targets, and Phantoms pursue them in 3D.
-- Entity collision boxes now use packaged species dimensions, with baby scale restored from NBT before spawn, including
-  baby villagers.
-- Fox prey acquisition and stalking now use a six-block radius, close prey enters melee, and pounce travel accounts
-  for physics and target bounds; stalking no longer applies pounce head tilt or vertical body bob.
 - Tipped arrow with infinity now can be picked up.
+- Fixed fire blocks not applying direct contact damage to living entities (#1824).
+- Fixed burning zombies not setting targets on fire on melee attacks (#1843).
 - Stairs now form and refresh inner and outer corners when placed or when neighboring blocks change.
 - 1.26.50+ clients get the jigsaw structure data they require before `StartGamePacket`, sent with empty rules like
   Geyser and gophertunnel do, so they no longer disconnect with "missing structure data".
@@ -57,6 +75,8 @@ Unless otherwise specified, any version comparison below is the comparison of th
   clients reject the item registry when they carry components such as `minecraft:block`.
 - Ladders, iron bars, string and other flat block items are drawn in hand on 1.26.50+ clients: items without extra
   data are sent without NBT.
+- Fixed entity container-holder components sharing a static owner reference across instances, which could resolve the
+  wrong entity when checking `doEntityDrops` or handling humanlike equipment container callbacks.
 
 # 0.14.0 (API 0.29.0) - 2026/7/22
 

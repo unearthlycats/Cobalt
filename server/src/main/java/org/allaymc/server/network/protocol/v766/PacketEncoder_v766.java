@@ -15,6 +15,7 @@ import org.allaymc.api.container.ContainerTypes;
 import org.allaymc.api.dialog.Dialog;
 import org.allaymc.api.dialog.ModelSettings;
 import org.allaymc.api.entity.Entity;
+import org.allaymc.api.entity.ai.memory.MemoryTypes;
 import org.allaymc.api.entity.action.*;
 import org.allaymc.api.entity.component.*;
 import org.allaymc.api.entity.data.EntityAnimation;
@@ -58,6 +59,7 @@ import org.allaymc.server.AllayServer;
 import org.allaymc.server.container.ContainerNetworkInfo;
 import org.allaymc.server.container.impl.UnopenedContainerId;
 import org.allaymc.server.container.processor.ContainerActionProcessor;
+import org.allaymc.server.entity.action.SwingArmAction;
 import org.allaymc.server.network.NetworkHelper;
 import org.allaymc.server.network.protocol.PacketEncoder;
 import org.allaymc.server.network.protocol.ProtocolData;
@@ -1552,10 +1554,9 @@ public class PacketEncoder_v766 extends PacketEncoder {
     }
 
     /**
-     * Adds metadata unique to supported concrete entity kinds. Missing
-     * projectile owners use minus one, optional name or damage information is
-     * omitted when unavailable, and unrecognized entity kinds add no further
-     * entries.
+     * Adds metadata unique to supported concrete entity kinds, including bow-use flags for Skeleton, Stray, and Bogged
+     * combat. Missing projectile owners use minus one, optional name or damage information is omitted when unavailable,
+     * and unrecognized entity kinds add no further entries.
      */
     private static void addTypeSpecificMetadata(Entity entity, EntityDataMap metadata) {
         switch (entity) {
@@ -1576,6 +1577,9 @@ public class PacketEncoder_v766 extends PacketEncoder {
                     metadata.put(EntityDataTypes.SCORE, player.getScoreTag());
                 }
             }
+            case EntitySkeleton skeleton -> addSkeletonBowCombatMetadata(skeleton, metadata);
+            case EntityStray stray -> addSkeletonBowCombatMetadata(stray, metadata);
+            case EntityBogged bogged -> addSkeletonBowCombatMetadata(bogged, metadata);
             case EntityFallingBlock fallingBlock -> {
                 metadata.setFlag(EntityFlag.FIRE_IMMUNE, true);
                 metadata.put(EntityDataTypes.VARIANT, fallingBlock.getBlockState().blockStateHash());
@@ -1663,6 +1667,17 @@ public class PacketEncoder_v766 extends PacketEncoder {
             default -> {
             }
         }
+    }
+
+    /**
+     * Adds Bedrock's bow-use and ranged-facing flags from the typed Skeleton's AI memory. Missing AI or null memory
+     * leaves the entity idle; Wither Skeletons use a separate interface and do not enter these branches.
+     */
+    private static void addSkeletonBowCombatMetadata(Entity entity, EntityDataMap metadata) {
+        boolean drawingBow = entity instanceof EntityIntelligent intelligent
+                && Boolean.TRUE.equals(intelligent.getMemoryStorage().get(MemoryTypes.SKELETON_DRAWING_BOW));
+        metadata.setFlag(EntityFlag.USING_ITEM, drawingBow);
+        metadata.setFlag(EntityFlag.FACING_TARGET_TO_RANGE_ATTACK, drawingBow);
     }
 
     /**
@@ -1930,7 +1945,9 @@ public class PacketEncoder_v766 extends PacketEncoder {
      * event integer, so the event continues to identify the displayed item. A
      * fishing bite returns three ordered events addressed to the same runtime
      * entity. Callers must preserve that sequence to transmit the complete bite
-     * effect rather than selecting only one returned packet.
+     * effect rather than selecting only one returned packet. Hand-bearing swing
+     * actions preserve their selected hand on protocol versions that serialize it;
+     * older codecs ignore that packet property and keep their original wire format.
      */
     @Override
     public Collection<BedrockPacket> encodeEntityAction(Entity entity, EntityAction action, boolean self) {
@@ -1938,16 +1955,9 @@ public class PacketEncoder_v766 extends PacketEncoder {
         Objects.requireNonNull(action, "action");
         return switch (action) {
             case SimpleEntityAction.SWING_ARM -> {
-                if (entity instanceof EntityPlayer) {
-                    // The controlling player supplies its own arm swing, so
-                    // suppress the echoed animation while observers still
-                    // receive the entity's swing packet.
-                    yield self
-                            ? List.of()
-                            : List.of(createAnimatePacket(entity, AnimatePacket.Action.SWING_ARM, 0));
-                }
-                yield List.of(createEntityEventPacket(entity, EntityEventType.ATTACK_START, 0));
+                yield encodeSwingArm(entity, self, HandSlot.MAINHAND);
             }
+            case SwingArmAction(HandSlot hand) -> encodeSwingArm(entity, self, hand);
             case SimpleEntityAction.HURT ->
                     List.of(createEntityEventPacket(entity, EntityEventType.HURT, 0));
             case SimpleEntityAction.DEATH ->
@@ -2045,11 +2055,40 @@ public class PacketEncoder_v766 extends PacketEncoder {
      * float data.
      */
     private static AnimatePacket createAnimatePacket(Entity entity, AnimatePacket.Action action, float data) {
+        return createAnimatePacket(entity, action, data, HandSlot.MAINHAND);
+    }
+
+    /**
+     * Creates an animation packet with the supplied hand and entity identity.
+     * v2225 serializes the hand after inherited animation fields, while older
+     * codecs ignore it and retain their prior packet layout.
+     */
+    private static AnimatePacket createAnimatePacket(
+            Entity entity,
+            AnimatePacket.Action action,
+            float data,
+            HandSlot hand
+    ) {
         var packet = new AnimatePacket();
         packet.setAction(action);
         packet.setRuntimeEntityId(entity.getRuntimeId());
         packet.setData(data);
+        packet.setHand(hand);
         return packet;
+    }
+
+    /**
+     * Encodes a swing with its selected hand for player entities. A player's own
+     * client already performs its input animation, so self echoes remain omitted;
+     * non-player swings keep the legacy attack-start event.
+     */
+    private static Collection<BedrockPacket> encodeSwingArm(Entity entity, boolean self, HandSlot hand) {
+        if (!(entity instanceof EntityPlayer)) {
+            return List.of(createEntityEventPacket(entity, EntityEventType.ATTACK_START, 0));
+        }
+        return self
+                ? List.of()
+                : List.of(createAnimatePacket(entity, AnimatePacket.Action.SWING_ARM, 0, hand));
     }
 
     /**

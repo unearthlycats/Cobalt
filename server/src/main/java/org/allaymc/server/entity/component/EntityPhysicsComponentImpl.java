@@ -463,14 +463,27 @@ public class EntityPhysicsComponentImpl implements EntityPhysicsComponent {
     /**
      * Returns whether the swept box fails this component's restricted area
      * guard. Rejection requires its minimum height to be below the dimension
-     * floor and both endpoint chunks to be unloaded; other out-of-range areas
-     * are not rejected here.
+     * floor and both endpoint chunks to be unloaded; endpoint coordinates
+     * select chunks using floor-based conversion.
+     *
+     * <p>
+     * The guard examines only the swept box's minimum height and two horizontal
+     * endpoint chunks. A loaded endpoint permits movement even when the path
+     * crosses unloaded intermediate chunks, while a box at or above the minimum
+     * dimension height bypasses this restriction. Flooring endpoints keeps
+     * negative fractional coordinates consistent with block and entity lookup.
      */
     private boolean notValidEntityArea(AABBd extendAABB) {
         var dimension = thisEntity.getDimension();
         return !(extendAABB.minY >= dimension.getDimensionType().getMinHeight()) &&
-               !dimension.getChunkManager().isChunkLoaded((int) extendAABB.minX >> 4, (int) extendAABB.minZ >> 4) &&
-               !dimension.getChunkManager().isChunkLoaded((int) extendAABB.maxX >> 4, (int) extendAABB.maxZ >> 4);
+               !dimension.getChunkManager().isChunkLoaded(
+                       MathUtils.blockToChunk(extendAABB.minX),
+                       MathUtils.blockToChunk(extendAABB.minZ)
+               ) &&
+               !dimension.getChunkManager().isChunkLoaded(
+                       MathUtils.blockToChunk(extendAABB.maxX),
+                       MathUtils.blockToChunk(extendAABB.maxZ)
+               );
     }
 
     /**

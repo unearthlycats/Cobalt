@@ -7,8 +7,11 @@ import org.allaymc.api.math.location.Location3d;
 import org.joml.Vector3d;
 import org.joml.Vector3dc;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -18,8 +21,9 @@ import static org.mockito.Mockito.withSettings;
 import static org.mockito.ArgumentCaptor.forClass;
 
 /**
- * {@code LookControllerTest} verifies smooth independent head turning, return-to-body behavior, and suppression of
- * unchanged rotation updates. These cases protect idle looks from snapping the body or emitting redundant movement.
+ * {@code LookControllerTest} verifies directional head tracking, continuous yaw across angle boundaries, return-to-body
+ * behavior, and suppression of unchanged updates. These cases protect client-facing rotations from snapping or
+ * appearing to spin through a full revolution.
  */
 class LookControllerTest {
 
@@ -37,6 +41,9 @@ class LookControllerTest {
         verify((EntityHeadYawComponent) entity).setHeadYaw(-12.0);
         var locationCaptor = forClass(org.allaymc.api.math.location.Location3dc.class);
         verify(entity).trySetLocation(locationCaptor.capture());
+        assertEquals(0.0, locationCaptor.getValue().x());
+        assertEquals(64.0, locationCaptor.getValue().y());
+        assertEquals(0.0, locationCaptor.getValue().z());
         assertEquals(0.0, locationCaptor.getValue().yaw());
         assertEquals(0.0, locationCaptor.getValue().pitch());
     }
@@ -70,6 +77,122 @@ class LookControllerTest {
     }
 
     /**
+     * Tracks a target directly behind along negative Z through the full independent head-yaw range.
+     * The shortest signed step must reach the rear angle without clamping the head to body yaw.
+     */
+    @Test
+    void negativeZTargetCanReachFullIndependentHeadTurn() {
+        var entity = createHeadedAnimal(-168, new Vector3d(0, 65, -10));
+        var controller = new LookController(true, false);
+
+        controller.control(entity);
+
+        verify((EntityHeadYawComponent) entity).setHeadYaw(-180.0);
+        var locationCaptor = forClass(org.allaymc.api.math.location.Location3dc.class);
+        verify(entity).trySetLocation(locationCaptor.capture());
+        assertEquals(0.0, locationCaptor.getValue().yaw());
+    }
+
+    /**
+     * Turns toward all four cardinal targets by the shortest bounded step. The negative-Z case crosses the signed
+     * boundary while retaining a nearby raw angle, so the movement packet cannot describe a full revolution.
+     */
+    @ParameterizedTest
+    @CsvSource({
+            "1.0, 0.0, -102.0, -90.0",
+            "-1.0, 0.0, 102.0, 90.0",
+            "0.0, 1.0, -12.0, 0.0",
+            "0.0, -1.0, 168.0, 180.0"
+    })
+    void targetOnEachHorizontalSideUsesNearestContinuousHeading(
+            double targetX,
+            double targetZ,
+            double initialHeadYaw,
+            double expectedHeadYaw
+    ) {
+        var entity = createHeadedAnimal(initialHeadYaw, new Vector3d(targetX, 65, targetZ));
+        var controller = new LookController(true, false);
+
+        controller.control(entity);
+
+        var yawCaptor = forClass(Double.class);
+        verify((EntityHeadYawComponent) entity).setHeadYaw(yawCaptor.capture());
+        assertEquals(expectedHeadYaw, yawCaptor.getValue(), 0.001);
+        assertTrue(Math.abs(yawCaptor.getValue() - initialHeadYaw) <= 12.0);
+    }
+
+    /**
+     * Interpolates across the signed boundary with a two-degree stored-value change instead of an equivalent-angle
+     * jump of nearly 360 degrees. This protects the raw rotation value consumed by Bedrock movement packets.
+     */
+    @Test
+    void headYawRemainsContinuousAcrossSignedBoundary() {
+        var entity = createHeadedAnimal(179, new Vector3d(0.01745, 65, -0.99985));
+        var controller = new LookController(true, false);
+
+        controller.control(entity);
+
+        var yawCaptor = forClass(Double.class);
+        verify((EntityHeadYawComponent) entity).setHeadYaw(yawCaptor.capture());
+        assertEquals(181.0, yawCaptor.getValue(), 0.001);
+        assertEquals(2.0, yawCaptor.getValue() - 179.0, 0.001);
+    }
+
+    /**
+     * Turns from negative one degree to positive one degree by the direct two-degree path. This guards smooth tracking
+     * through zero independently of the signed half-turn boundary.
+     */
+    @Test
+    void headYawRemainsSmoothAcrossZero() {
+        var entity = createHeadedAnimal(-1.0, new Vector3d(-0.0174524064, 65, 0.9998476952));
+        var controller = new LookController(true, false);
+
+        controller.control(entity);
+
+        var yawCaptor = forClass(Double.class);
+        verify((EntityHeadYawComponent) entity).setHeadYaw(yawCaptor.capture());
+        assertEquals(1.0, yawCaptor.getValue(), 0.001);
+        assertEquals(2.0, yawCaptor.getValue() + 1.0, 0.001);
+    }
+
+    /**
+     * Smooths pitch toward targets above and below the entity with symmetric signed steps.
+     * The head-yaw component remains independently controlled while pitch uses the body orientation field.
+     */
+    @Test
+    void targetPitchMovesSmoothlyAboveAndBelow() {
+        var above = createHeadedAnimal(0, new Vector3d(0, 66, 0));
+        var below = createHeadedAnimal(0, new Vector3d(0, 64, 0));
+        var controller = new LookController(true, false);
+
+        controller.control(above);
+        controller.control(below);
+
+        var aboveLocation = forClass(org.allaymc.api.math.location.Location3dc.class);
+        verify(above).trySetLocation(aboveLocation.capture());
+        assertEquals(-12.0, aboveLocation.getValue().pitch());
+        var belowLocation = forClass(org.allaymc.api.math.location.Location3dc.class);
+        verify(below).trySetLocation(belowLocation.capture());
+        assertEquals(12.0, belowLocation.getValue().pitch());
+    }
+
+    /**
+     * Reaches the full downward pitch endpoint without overshooting its supported range.
+     * This protects vertical target tracking when the entity is already near the pitch limit.
+     */
+    @Test
+    void targetPitchReachesFullDownwardRange() {
+        var entity = createHeadedAnimal(0, new Vector3d(0, 64, 0), 84);
+        var controller = new LookController(true, false);
+
+        controller.control(entity);
+
+        var locationCaptor = forClass(org.allaymc.api.math.location.Location3dc.class);
+        verify(entity).trySetLocation(locationCaptor.capture());
+        assertEquals(90.0, locationCaptor.getValue().pitch());
+    }
+
+    /**
      * Follows a sharply changed route direction without snapping the body to the segment in one control tick.
      * The bound preserves coherent route-facing movement while avoiding abrupt turns between nearby destinations.
      */
@@ -87,6 +210,25 @@ class LookControllerTest {
         verify(entity).trySetLocation(locationCaptor.capture());
         double desiredYaw = MathUtils.getYawFromVector(new Vector3d(10, 0, 0));
         assertEquals(Math.copySign(24.0, desiredYaw), locationCaptor.getValue().yaw());
+    }
+
+    /**
+     * Keeps route-driven body yaw continuous when its desired heading crosses the signed boundary. The body and head
+     * share the same turn calculation, so both movement angles must retain their small numeric change.
+     */
+    @Test
+    void routeBodyYawRemainsContinuousAcrossSignedBoundary() {
+        var entity = createHeadedAnimal(179.0, null, 0.0, 179.0);
+        when(entity.hasMoveDirection()).thenReturn(true);
+        when(entity.getMoveDirectionEnd()).thenReturn(new Vector3d(0.01745, 64, -0.99985));
+        var controller = new LookController(false, true, 12);
+
+        controller.control(entity);
+
+        var locationCaptor = forClass(org.allaymc.api.math.location.Location3dc.class);
+        verify(entity).trySetLocation(locationCaptor.capture());
+        assertEquals(181.0, locationCaptor.getValue().yaw(), 0.001);
+        assertEquals(2.0, locationCaptor.getValue().yaw() - 179.0, 0.001);
     }
 
     /**
@@ -112,8 +254,27 @@ class LookControllerTest {
      * Creates an intelligent test animal with an independent head-yaw component and configurable look target.
      */
     private EntityIntelligent createHeadedAnimal(double headYaw, Vector3dc lookTarget) {
+        return createHeadedAnimal(headYaw, lookTarget, 0);
+    }
+
+    /**
+     * Creates an intelligent test animal with the requested independent head and body pitch state.
+     */
+    private EntityIntelligent createHeadedAnimal(double headYaw, Vector3dc lookTarget, double pitch) {
+        return createHeadedAnimal(headYaw, lookTarget, pitch, 0.0);
+    }
+
+    /**
+     * Creates a headed test animal with the requested head yaw, body yaw, pitch, and look target.
+     */
+    private EntityIntelligent createHeadedAnimal(
+            double headYaw,
+            Vector3dc lookTarget,
+            double pitch,
+            double bodyYaw
+    ) {
         var entity = mock(EntityIntelligent.class, withSettings().extraInterfaces(EntityHeadYawComponent.class));
-        when(entity.getLocation()).thenReturn(new Location3d(0, 64, 0, 0, 0, null));
+        when(entity.getLocation()).thenReturn(new Location3d(0, 64, 0, pitch, bodyYaw, null));
         when(entity.getLookTarget()).thenReturn(lookTarget);
         when(entity.getEyeHeight()).thenReturn(1.0);
         when(entity.isPitchEnabled()).thenReturn(true);

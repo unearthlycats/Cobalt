@@ -569,21 +569,20 @@ public interface EntityBaseComponent extends EntityComponent, CommandSender, Has
      */
     default boolean isActive() {
         var loc = getLocation();
-        int cx = (int) Math.floor(loc.x()) >> 4;
-        int cz = (int) Math.floor(loc.z()) >> 4;
+        int cx = MathUtils.blockToChunk(loc.x());
+        int cz = MathUtils.blockToChunk(loc.z());
         return getDimension().getChunkManager().isChunkActive(cx, cz);
     }
 
     /**
-     * Returns whether the chunk derived from the current location is loaded.
-     * This helper truncates coordinates to integers before shifting to chunk
-     * coordinates, which differs from flooring for negative fractional
-     * positions near chunk boundaries.
+     * Returns whether the chunk containing the current location is loaded.
+     * Flooring each coordinate before shifting preserves the negative-side
+     * chunk for fractional positions just below a chunk boundary.
      */
     default boolean isCurrentChunkLoaded() {
         var loc = getLocation();
-        var cx = (int) loc.x() >> 4;
-        var cz = (int) loc.z() >> 4;
+        var cx = MathUtils.blockToChunk(loc.x());
+        var cz = MathUtils.blockToChunk(loc.z());
         return loc.dimension().getChunkManager().isChunkLoaded(cx, cz);
     }
 
@@ -605,15 +604,14 @@ public interface EntityBaseComponent extends EntityComponent, CommandSender, Has
     }
 
     /**
-     * Returns the loaded chunk derived from the current location, or
-     * {@code null} when unavailable. Coordinates are truncated before chunk
-     * conversion, so negative fractional positions follow this helper's
-     * truncation behavior rather than floor-based chunk selection.
+     * Returns the loaded chunk containing the current location, or {@code null}
+     * when unavailable. Flooring before chunk conversion matches block lookup
+     * for negative fractional coordinates.
      */
     default Chunk getCurrentChunk() {
         var loc = getLocation();
-        var cx = (int) loc.x() >> 4;
-        var cz = (int) loc.z() >> 4;
+        var cx = MathUtils.blockToChunk(loc.x());
+        var cz = MathUtils.blockToChunk(loc.z());
         return loc.dimension().getChunkManager().getChunk(cx, cz);
     }
 

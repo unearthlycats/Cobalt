@@ -25,15 +25,16 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static org.mockito.ArgumentMatchers.any;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentCaptor.forClass;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * {@code FoxPounceExecutorTest} verifies fox hunting state transitions through the executor's public behavior
@@ -110,6 +111,42 @@ class FoxPounceExecutorTest {
         verify(fox).setMovementSpeed(0.06f);
         verify(fox).setMoveTarget(any(Vector3dc.class));
         verify(memory).put(MemoryTypes.FOX_STALKING, true);
+    }
+
+    /**
+     * Faces prey just across the signed boundary by a two-degree body turn. This protects the shared packet path from
+     * encoding the Fox's short negative-Z adjustment as an almost complete revolution.
+     */
+    @Test
+    void negativeZPounceFacingKeepsBodyYawContinuous() {
+        var fox = mock(EntityIntelligent.class);
+        var target = mock(EntityLiving.class);
+        var memory = mock(MemoryStorage.class);
+        var behaviorGroup = mock(BehaviorGroup.class);
+        var dimension = mock(Dimension.class);
+        var manager = mock(EntityManager.class);
+        when(fox.getMemoryStorage()).thenReturn(memory);
+        when(fox.getBehaviorGroup()).thenReturn(behaviorGroup);
+        when(fox.getDimension()).thenReturn(dimension);
+        when(fox.getLocation()).thenReturn(new Location3d(0, 0, 0, 0, 179, dimension));
+        when(target.getDimension()).thenReturn(dimension);
+        when(target.getLocation()).thenReturn(new Location3d(0.05585, 0, -3.2, dimension));
+        when(target.isDead()).thenReturn(false);
+        stubCollisionBoxes(fox, target);
+        when(memory.get(MemoryTypes.ATTACK_TARGET)).thenReturn(100L);
+        when(memory.get(MemoryTypes.FOX_STALKING)).thenReturn(false);
+        when(dimension.getEntityManager()).thenReturn(manager);
+        when(manager.getEntity(100L)).thenReturn(target);
+
+        var executor = new FoxPounceExecutor();
+        executor.onStart(fox);
+
+        assertTrue(executor.execute(fox));
+
+        var locationCaptor = forClass(Location3dc.class);
+        verify(fox).trySetLocation(locationCaptor.capture());
+        assertEquals(181.0, locationCaptor.getValue().yaw(), 0.001);
+        assertEquals(2.0, locationCaptor.getValue().yaw() - 179.0, 0.001);
     }
 
     /**

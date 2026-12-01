@@ -17,6 +17,7 @@ import org.allaymc.api.eventbus.event.entity.EntityPortalEnterEvent;
 import org.allaymc.api.eventbus.event.player.*;
 import org.allaymc.api.item.component.ItemShieldBaseComponent;
 import org.allaymc.api.item.interfaces.ItemShieldStack;
+import org.allaymc.api.math.MathUtils;
 import org.allaymc.api.math.location.Location3dc;
 import org.allaymc.api.math.location.Location3i;
 import org.allaymc.api.math.location.Location3ic;
@@ -582,10 +583,8 @@ public class EntityPlayerBaseComponentImpl extends EntityBaseComponentImpl imple
         }
 
         var location = thisPlayer.getLocation();
-        // Integer conversion truncates fractional negative coordinates before the
-        // chunk shift, so a position just below zero selects the zero-side center.
-        var centerChunkX = (int) location.x() >> 4;
-        var centerChunkZ = (int) location.z() >> 4;
+        var centerChunkX = MathUtils.blockToChunk(location.x());
+        var centerChunkZ = MathUtils.blockToChunk(location.z());
         var radius = thisPlayer.getChunkLoadingRadius();
         // Runtime identifiers deduplicate players encountered by the chunk scan,
         // avoiding repeated despawn and spawn messages for the same observed player.

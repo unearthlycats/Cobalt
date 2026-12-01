@@ -64,6 +64,15 @@ public final class MathUtils {
     }
 
     /**
+     * Returns the chunk coordinate containing a world-space block coordinate.
+     * Flooring before shifting keeps negative fractional positions in their
+     * mathematically correct chunk.
+     */
+    public static int blockToChunk(double blockCoordinate) {
+        return (int) Math.floor(blockCoordinate) >> 4;
+    }
+
+    /**
      * Returns a new integer vector by rounding each coordinate upward. The input vector
      * remains unchanged; conversion to {@code int} follows Java narrowing for nonfinite or
      * out-of-range coordinates.
@@ -165,9 +174,9 @@ public final class MathUtils {
     }
 
     /**
-     * Returns the horizontal direction angle in degrees for {@code vector}. A vector
-     * without a horizontal component returns {@code 0}; the result also snaps angles with
-     * absolute magnitude below {@code 1E-10} degrees to zero.
+     * Returns the signed horizontal direction angle in degrees for {@code vector}. A vector
+     * without a horizontal component returns {@code 0}; other results are normalized to the
+     * range from negative 180 through positive 180 degrees, with tiny angles snapped to zero.
      */
     public static double getYawFromVector(Vector3dc vector) {
         double length = vector.x() * vector.x() + vector.z() * vector.z();
@@ -176,9 +185,9 @@ public final class MathUtils {
         if (length == 0) {
             return 0;
         }
-        double yaw = toDegrees(asin(-vector.x() / sqrt(length)));
-        // Snap numerical residue near zero while preserving the opposite horizontal hemisphere.
-        return -vector.z() > 0.0D ? 180.0D - yaw : StrictMath.abs(yaw) < 1E-10 ? 0 : yaw;
+        double yaw = toDegrees(atan2(-vector.x(), vector.z()));
+        // Keep the zero-facing direction exact without changing either side of the rear hemisphere.
+        return StrictMath.abs(yaw) < 1E-10 ? 0 : yaw;
     }
 
     /**

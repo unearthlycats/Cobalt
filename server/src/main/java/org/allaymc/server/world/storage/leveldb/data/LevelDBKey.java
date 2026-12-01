@@ -154,6 +154,11 @@ public enum LevelDBKey {
      * entity identifier encoded in little-endian order.
      */
     private static final byte[] ENTITY_PREFIX = "actorprefix".getBytes();
+    /**
+     * {@code ENTITY_OWNER_PREFIX} prefixes Allay-owned actor keys recording
+     * which chunk digest currently owns each actor record.
+     */
+    private static final byte[] ENTITY_OWNER_PREFIX = "allay_entity_owner".getBytes();
 
     /**
      * Stored record discriminator.
@@ -199,6 +204,14 @@ public enum LevelDBKey {
      */
     public static byte[] indexEntity(long entityUniqueId) {
         return org.allaymc.server.utils.Utils.appendBytes(ENTITY_PREFIX, longToBytes(entityUniqueId));
+    }
+
+    /**
+     * Returns the Allay-owned key that records the digest currently owning the
+     * supplied persistent entity identifier.
+     */
+    public static byte[] indexEntityOwner(long entityUniqueId) {
+        return org.allaymc.server.utils.Utils.appendBytes(ENTITY_OWNER_PREFIX, longToBytes(entityUniqueId));
     }
 
     /**
