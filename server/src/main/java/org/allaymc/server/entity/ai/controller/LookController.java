@@ -9,25 +9,21 @@ import org.joml.Vector3d;
 
 /**
  * {@code LookController} derives body yaw, head yaw, and pitch from route and look-target memories.
- * Route following uses a configurable body-turn bound, while target following can keep pitch horizontal and uses
- * the independent head-yaw component when present. Its yaw values remain continuous across signed-angle boundaries so
- * packet updates do not turn a short crossing into a full spin.
+ * A valid route owns body yaw while movement is active; an optional stopped-target policy lets a stationary entity
+ * turn its body toward its target instead of twisting its head through a full revolution.
  *
  * <p>
- * Route-derived body yaw follows the next movement segment with a caller-selected per-tick turn bound. Existing callers
- * retain direct route alignment by using the default bound; passive-animal registrations select a smaller step. A look
- * target changes head yaw without turning the body, and the controller follows the full signed yaw range by a bounded
- * amount per control tick. It wraps only the angular difference, then retains the resulting unwrapped angle for the
- * next update.
- * When target following has no target, the head eases back toward the current body direction; entities without the
- * head-yaw component retain their existing independent-rotation limitation.
+ * Route-derived body yaw follows the next movement segment with a caller-selected per-tick turn bound. Target tracking
+ * can instead turn the body toward a stationary target when no route segment owns orientation. A configurable head
+ * offset keeps the head inside a comfortable range of that body direction; the body then takes over large turns.
+ * Existing constructors preserve route-only body steering and unrestricted target head yaw, while profiles that need
+ * coordinated combat aiming opt into both target-body steering and a head limit.
  *
  * <p>
- * Target pitch is measured from the entity's eye position when enabled and approaches the desired angle gradually;
- * route pitch is available only when target following is disabled. Callers can disable target pitch when looking
- * should turn only the head horizontally; those entities end with zero body pitch. The controller requests a location update only when body
- * yaw, pitch, or head yaw changes, allowing the existing move broadcast to synchronize changed head rotation without
- * emitting redundant movement packets for unchanged orientation.
+ * Yaw differences are normalized before bounded interpolation, but resulting angles remain continuous across signed
+ * boundaries. Target pitch is measured from eye positions and approaches its destination gradually; callers can disable
+ * target pitch when elevation should not tilt the body. The controller updates independent head yaw before requesting
+ * a location change, allowing the existing movement broadcast to synchronize both rotations without redundant packets.
  *
  * @author daoge_cmd
  */
@@ -42,6 +38,7 @@ public class LookController implements Controller {
     private static final double MAX_HEAD_YAW_STEP_DEGREES = 12.0;
     private static final double MAX_TARGET_PITCH_STEP_DEGREES = 12.0;
     private static final double ROTATION_EPSILON = 0.001; // minimum encoded orientation change in degrees
+    private static final int UNRESTRICTED_HEAD_YAW_OFFSET_DEGREES = 180; // disables body-relative head clamping
 
     /**
      * Target-based head orientation flag.
@@ -58,9 +55,19 @@ public class LookController implements Controller {
     private final boolean lookAtTargetPitch;
 
     /**
-     * {@code maxBodyYawStepDegrees} sets the maximum route-driven body turn per control tick.
+     * {@code maxBodyYawStepDegrees} sets the maximum body-yaw turn per control tick.
      */
     private final int maxBodyYawStepDegrees;
+
+    /**
+     * {@code maxHeadYawOffsetDegrees} limits the shortest-path offset between target-facing head and body.
+     */
+    private final int maxHeadYawOffsetDegrees;
+
+    /**
+     * {@code turnBodyTowardTargetWhenStopped} gives target yaw body control only without a route segment.
+     */
+    private final boolean turnBodyTowardTargetWhenStopped;
 
     /**
      * Creates a controller with the supplied target and route orientation flags.
@@ -93,25 +100,84 @@ public class LookController implements Controller {
             int maxBodyYawStepDegrees,
             boolean lookAtTargetPitch
     ) {
+        this(
+                lookAtTarget,
+                lookAtRoute,
+                maxBodyYawStepDegrees,
+                lookAtTargetPitch,
+                UNRESTRICTED_HEAD_YAW_OFFSET_DEGREES,
+                false
+        );
+    }
+
+    /**
+     * Creates a controller with bounded head offset and optional target-driven body turns while stopped.
+     * Routes continue to own body yaw during movement; target yaw owns it only when no usable route segment exists.
+     *
+     * @param lookAtTarget whether a look target supplies head yaw and target pitch
+     * @param lookAtRoute whether an active route supplies body yaw
+     * @param maxBodyYawStepDegrees maximum body-yaw change per control tick
+     * @param maxHeadYawOffsetDegrees maximum shortest-path head offset from body yaw
+     * @param turnBodyTowardTargetWhenStopped whether the target steers body yaw without an enabled route segment
+     * @throws IllegalArgumentException if the body step is outside 1 through 180 or the head offset is outside 0
+     *                                  through 180 degrees
+     */
+    public LookController(
+            boolean lookAtTarget,
+            boolean lookAtRoute,
+            int maxBodyYawStepDegrees,
+            int maxHeadYawOffsetDegrees,
+            boolean turnBodyTowardTargetWhenStopped
+    ) {
+        this(
+                lookAtTarget,
+                lookAtRoute,
+                maxBodyYawStepDegrees,
+                true,
+                maxHeadYawOffsetDegrees,
+                turnBodyTowardTargetWhenStopped
+        );
+    }
+
+    /**
+     * Validates shared angle limits and stores how target tracking participates in body orientation.
+     * The head offset uses the shortest signed difference, while target-driven body turning remains subordinate to a
+     * route segment whenever both orientation sources are available.
+     *
+     * @throws IllegalArgumentException if either angle limit is outside its supported range
+     */
+    private LookController(
+            boolean lookAtTarget,
+            boolean lookAtRoute,
+            int maxBodyYawStepDegrees,
+            boolean lookAtTargetPitch,
+            int maxHeadYawOffsetDegrees,
+            boolean turnBodyTowardTargetWhenStopped
+    ) {
         if (maxBodyYawStepDegrees < 1 || maxBodyYawStepDegrees > 180) {
             throw new IllegalArgumentException("maxBodyYawStepDegrees must be between 1 and 180");
+        }
+        if (maxHeadYawOffsetDegrees < 0 || maxHeadYawOffsetDegrees > 180) {
+            throw new IllegalArgumentException("maxHeadYawOffsetDegrees must be between 0 and 180");
         }
         this.lookAtTarget = lookAtTarget;
         this.lookAtRoute = lookAtRoute;
         this.maxBodyYawStepDegrees = maxBodyYawStepDegrees;
         this.lookAtTargetPitch = lookAtTargetPitch;
+        this.maxHeadYawOffsetDegrees = maxHeadYawOffsetDegrees;
+        this.turnBodyTowardTargetWhenStopped = turnBodyTowardTargetWhenStopped;
     }
 
     /**
      * Applies orientation from the enabled route and target sources while limiting head-yaw changes.
      *
      * <p>
-     * Route orientation approaches the next segment's body yaw by a bounded step and supplies head yaw and pitch only
-     * when target following is disabled. A target point supplies head yaw independently and supplies body pitch only
-     * when {@code lookAtTargetPitch} is enabled; otherwise target elevation cannot tilt the body. Head yaw follows
-     * the shortest signed angular path without a body-relative clamp, so targets in either horizontal hemisphere
-     * remain trackable while body yaw stays route-driven. The head returns gradually to body yaw after the target
-     * disappears. Entities without {@code EntityHeadYawComponent} receive no target-only head rotation.
+     * Route orientation approaches the next segment's body yaw by a bounded step and has priority over target-driven
+     * body turns. When no route segment is available, the optional stopped-target policy approaches target yaw instead.
+     * The head tracks the same target on the shortest signed path, limited to {@code maxHeadYawOffsetDegrees} from the
+     * body; after target loss it eases back toward body yaw. Target elevation changes body pitch only when
+     * {@code lookAtTargetPitch} is enabled. Entities without {@code EntityHeadYawComponent} receive no independent
+     * head rotation, but retain body and pitch updates.
      *
      * <p>
      * The shortest signed difference is wrapped before the turn bound is applied, but the new yaw is not wrapped
@@ -119,11 +185,10 @@ public class LookController implements Controller {
      * two-degree packet change instead of appearing as a transition from {@code 179} to {@code -179}.
      *
      * <p>
-     * The desired head yaw advances by at most twelve degrees per call, and enabled target or route pitch approaches
-     * its desired value by the same bounded amount without treating pitch as a circular angle. The component is
-     * updated before {@code trySetLocation} so the existing movement packet contains the new head angle. No location
-     * request is made when all encoded orientation values are unchanged, avoiding needless events and broadcasts
-     * while preserving the entity's position and dimension.
+     * Head yaw and enabled pitch approach their destinations by bounded amounts; pitch is linear rather than circular.
+     * The component is updated before {@code trySetLocation} so its movement packet contains the new head angle. No
+     * location request is made when all encoded orientation values are unchanged, avoiding needless events and
+     * broadcasts while preserving position and dimension.
      */
     @Override
     public boolean control(EntityIntelligent entity) {
@@ -135,6 +200,10 @@ public class LookController implements Controller {
         boolean shouldUpdatePitch = false;
         boolean shouldSetHeadYaw = false;
         double desiredHeadYaw = bodyYaw;
+        boolean routeControlsBodyYaw = false;
+        boolean hasTargetYaw = false;
+        double desiredTargetYaw = bodyYaw;
+        Vector3d targetDirection = null;
 
         if (lookAtRoute && entity.hasMoveDirection()) {
             var end = entity.getMoveDirectionEnd();
@@ -142,6 +211,7 @@ public class LookController implements Controller {
                 var routeDirection = new Vector3d(end.x() - loc.x(), end.y() - loc.y(), end.z() - loc.z());
                 double desiredBodyYaw = MathUtils.getYawFromVector(routeDirection);
                 bodyYaw = rotateTowards(loc.yaw(), desiredBodyYaw, maxBodyYawStepDegrees);
+                routeControlsBodyYaw = true;
                 if (!lookAtTarget) {
                     shouldSetHeadYaw = true;
                     desiredHeadYaw = bodyYaw;
@@ -154,15 +224,26 @@ public class LookController implements Controller {
         if (lookAtTarget && lookTarget != null) {
             // Entity-following executors supply the target eye position. Subtract this
             // entity's eye height here so target pitch compares eyes rather than feet.
-            var toTarget = new Vector3d(lookTarget.x() - loc.x(), lookTarget.y() - (loc.y() + entity.getEyeHeight()), lookTarget.z() - loc.z());
+            targetDirection = new Vector3d(
+                    lookTarget.x() - loc.x(),
+                    lookTarget.y() - (loc.y() + entity.getEyeHeight()),
+                    lookTarget.z() - loc.z()
+            );
+            hasTargetYaw = targetDirection.x() != 0 || targetDirection.z() != 0;
+            if (hasTargetYaw) {
+                desiredTargetYaw = MathUtils.getYawFromVector(targetDirection);
+            }
             if (entity.isPitchEnabled() && lookAtTargetPitch) {
-                desiredPitch = MathUtils.getPitchFromVector(toTarget);
+                desiredPitch = MathUtils.getPitchFromVector(targetDirection);
             } else {
                 desiredPitch = 0;
             }
             shouldUpdatePitch = true;
             shouldSetHeadYaw = true;
-            desiredHeadYaw = MathUtils.getYawFromVector(toTarget);
+            desiredHeadYaw = hasTargetYaw ? desiredTargetYaw : bodyYaw;
+            if (turnBodyTowardTargetWhenStopped && !routeControlsBodyYaw && hasTargetYaw) {
+                bodyYaw = rotateTowards(loc.yaw(), desiredTargetYaw, maxBodyYawStepDegrees);
+            }
         } else if (lookAtTarget) {
             shouldSetHeadYaw = true;
             desiredHeadYaw = bodyYaw;
@@ -178,8 +259,20 @@ public class LookController implements Controller {
 
         boolean headYawChanged = false;
         if (shouldSetHeadYaw && entity instanceof EntityHeadYawComponent headYawComponent) {
+            if (hasTargetYaw) {
+                double targetOffset = wrapYawDifference(desiredHeadYaw - bodyYaw);
+                targetOffset = Math.max(
+                        -maxHeadYawOffsetDegrees,
+                        Math.min(maxHeadYawOffsetDegrees, targetOffset)
+                );
+                desiredHeadYaw = bodyYaw + targetOffset;
+            }
             double currentHeadYaw = headYawComponent.getHeadYaw();
-            double nextHeadYaw = rotateTowards(currentHeadYaw, desiredHeadYaw, MAX_HEAD_YAW_STEP_DEGREES);
+            // A limited head must keep pace with bounded body turns so its permitted offset remains reachable.
+            double headYawStep = maxHeadYawOffsetDegrees == UNRESTRICTED_HEAD_YAW_OFFSET_DEGREES
+                    ? MAX_HEAD_YAW_STEP_DEGREES
+                    : Math.max(MAX_HEAD_YAW_STEP_DEGREES, maxBodyYawStepDegrees);
+            double nextHeadYaw = rotateTowards(currentHeadYaw, desiredHeadYaw, headYawStep);
             if (Math.abs(wrapYawDifference(nextHeadYaw - currentHeadYaw)) > ROTATION_EPSILON) {
                 headYawComponent.setHeadYaw(nextHeadYaw);
                 headYawChanged = true;

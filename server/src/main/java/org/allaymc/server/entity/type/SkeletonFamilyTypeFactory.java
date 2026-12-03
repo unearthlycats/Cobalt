@@ -44,11 +44,22 @@ import java.util.Objects;
  * The factory preserves each generated public skeleton interface by selecting a handwritten intelligent implementation
  * instead of replacing a typed implementation with {@code EntityIntelligentMobImpl}. Each profile receives fresh
  * component state and a fresh behavior group, while the shared ranged executor separates each species' firing distance
- * from its longer pursuit limit. Visible targets in range stop route movement without cancelling vertical physics;
- * targets beyond the firing band remain pursuable through the same route finder, preventing stationary Skeletons from
- * failing to close distance and ordinary horizontal steering from continuing during a shot.
+ * from its longer pursuit limit. The shared {@code WalkController} and {@code LookController} give movement and
+ * orientation one route-driven pipeline: body yaw follows movement while a route exists, then turns toward a stationary
+ * combat target when aiming. Head yaw stays within the configured offset of the body, so large target turns move the
+ * body rather than twisting the neck.
+ *
+ * <p>
+ * Visible targets in range stop route movement without cancelling vertical physics; targets beyond the firing band
+ * remain pursuable through the same route finder. Cooldown movement uses that controller pipeline, then the route is
+ * cleared before the next charge so the Skeleton settles and faces its target while drawing.
  */
 public final class SkeletonFamilyTypeFactory {
+
+    /**
+     * Bounds target-facing Skeleton head yaw so the body turns for larger combat-direction changes.
+     */
+    private static final int SKELETON_MAX_HEAD_YAW_OFFSET_DEGREES = 75;
 
     /**
      * Prevents construction of this stateless typed factory.
@@ -167,9 +178,10 @@ public final class SkeletonFamilyTypeFactory {
     }
 
     /**
-     * Creates a fresh skeleton behavior group with periodic combat sensing,
-     * combat priority above roaming, route and look controllers, and one
-     * species-specific ranged executor.
+     * Creates a skeleton behavior group with combat priority over roaming,
+     * species-specific ranged execution, and shared movement and orientation
+     * controllers. Route direction owns body yaw during movement; a target owns
+     * it while stopped, and the head remains within its configured yaw offset.
      *
      * @param profile ranged and melee tuning
      * @return fresh behavior group
@@ -192,7 +204,13 @@ public final class SkeletonFamilyTypeFactory {
                         .controls(BehaviorControl.MOVE)
                         .build())
                 .controller(new WalkController(0.02, 20))
-                .controller(new LookController(true, true, 20))
+                .controller(new LookController(
+                        true,
+                        true,
+                        20,
+                        SKELETON_MAX_HEAD_YAW_OFFSET_DEGREES,
+                        true
+                ))
                 .controller(new FluctuateController())
                 .routeFinder(new FlatAStarRouteFinder(new WalkingPosEvaluator()))
                 .build();
