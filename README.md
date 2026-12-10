@@ -140,7 +140,7 @@ a pull request! Please ensure your code follows our coding standards and include
 
 This project exists thanks to the participation of the following developers:
 
-![contributors](https://contrib.rocks/image?repo=AllayMC/Allay)
+![contributors](https://contrib.rocks/image?repo=unearthlycats/Cobalt)
 
 ### Feedback
 
